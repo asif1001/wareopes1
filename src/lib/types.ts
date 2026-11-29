@@ -23,6 +23,20 @@ export type ContainerBooking = {
     bookingDate: Date;
 }
 
+export type ShipmentStatusChange = {
+    at: Date;
+    by: string;
+    from: ShipmentStatus;
+    to: ShipmentStatus;
+};
+
+export type SerializableShipmentStatusChange = {
+    at: string;
+    by: string;
+    from: ShipmentStatus;
+    to: ShipmentStatus;
+};
+
 export type Shipment = {
     id: string;
     source: string; // from sources collection
@@ -40,6 +54,8 @@ export type Shipment = {
     whEtaConfirmedByLogistics?: Date | null;
     cleared: boolean;
     actualClearedDate?: Date | null;
+    /** Date the shipment was marked completed (asked when status → Completed). */
+    completedDate?: Date | null;
     totalCases: number;
     domLines: number;
     bulkLines: number;
@@ -47,6 +63,7 @@ export type Shipment = {
     generalRemark: string;
     remark?: string;
     bookings?: ContainerBooking[];
+    statusHistory?: ShipmentStatusChange[];
     monthYear?: string; // e.g., "Aug 24"
     createdAt: Timestamp;
     updatedAt: Timestamp;
@@ -61,7 +78,7 @@ export type SerializableContainerBooking = {
     bookingDate: string;
 }
 
-export type SerializableShipment = Omit<Shipment, 'bahrainEta' | 'originalDocumentReceiptDate' | 'actualBahrainEta' | 'lastStorageDay' | 'whEtaRequestedByParts' | 'whEtaConfirmedByLogistics' | 'actualClearedDate' | 'createdAt' | 'updatedAt' | 'bookings'> & {
+export type SerializableShipment = Omit<Shipment, 'bahrainEta' | 'originalDocumentReceiptDate' | 'actualBahrainEta' | 'lastStorageDay' | 'whEtaRequestedByParts' | 'whEtaConfirmedByLogistics' | 'actualClearedDate' | 'completedDate' | 'createdAt' | 'updatedAt' | 'bookings' | 'statusHistory'> & {
     bahrainEta: string;
     originalDocumentReceiptDate: string | null;
     actualBahrainEta: string | null;
@@ -69,7 +86,9 @@ export type SerializableShipment = Omit<Shipment, 'bahrainEta' | 'originalDocume
     whEtaRequestedByParts: string | null;
     whEtaConfirmedByLogistics: string | null;
     actualClearedDate: string | null;
+    completedDate: string | null;
     bookings?: SerializableContainerBooking[];
+    statusHistory?: SerializableShipmentStatusChange[];
     createdAt: string;
     updatedAt: string;
 };
@@ -275,18 +294,54 @@ export type ClearedContainerSummary = {
     monthlyBySource?: { [source: string]: { month: string; containers: number }[] };
 }
 
+export type ClearedShipmentPeriodPoint = {
+  month?: string;
+  week?: string;
+  year?: string;
+  shipments: number;
+  domLines: number;
+  bulkLines: number;
+};
+
 export type ClearedShipmentSummary = {
-  monthlyData: { month: string; domLines: number; bulkLines: number }[];
-  weeklyData: { week: string; domLines: number; bulkLines: number }[];
-  yearlyData: { year: string; domLines: number; bulkLines: number }[];
+  monthlyData: ClearedShipmentPeriodPoint[];
+  weeklyData: ClearedShipmentPeriodPoint[];
+  yearlyData: ClearedShipmentPeriodPoint[];
   sourceData: { [key: string]: number };
   bySource: {
-      monthly: { [key: string]: { month: string; domLines: number; bulkLines: number }[] };
-      weekly: { [key: string]: { week: string; domLines: number; bulkLines: number }[] };
-      yearly: { [key: string]: { year: string; domLines: number; bulkLines: number }[] };
+      monthly: { [key: string]: ClearedShipmentPeriodPoint[] };
+      weekly: { [key: string]: ClearedShipmentPeriodPoint[] };
+      yearly: { [key: string]: ClearedShipmentPeriodPoint[] };
   };
   // Deprecated
-  monthlyBySource?: { [key: string]: { month: string; domLines: number; bulkLines: number }[] };
+  monthlyBySource?: { [key: string]: ClearedShipmentPeriodPoint[] };
+};
+
+export type DashboardReminderItem = {
+  id: string;
+  category: "Vehicle" | "MHE" | "Gate Pass" | "Driving Licence";
+  name: string;
+  detail: string;
+  expiryDate: string;
+  daysRemaining: number;
+  href: string;
+};
+
+export type DashboardStatusChange = {
+  id: string;
+  shipmentId: string;
+  invoice: string;
+  containerNo: string | null;
+  from: ShipmentStatus;
+  to: ShipmentStatus;
+  at: string;
+  by: string;
+};
+
+export type DashboardPendingKpis = {
+  wipContainers: number;
+  arrivedContainers: number;
+  pendingLines: number;
 };
 
 export type FormFieldType = 'text' | 'number' | 'textarea' | 'dropdown' | 'checkbox' | 'date';

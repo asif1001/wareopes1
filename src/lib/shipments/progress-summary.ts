@@ -10,8 +10,10 @@ export type ShipmentProgressRow = {
   status: ProgressStatus;
   section: "active" | "completed";
   numContainers: number;
-  arrivalDate: string | null;
+  /** Latest container booking / arriving date across all containers. */
+  lastContRecDt: string | null;
   startDate: string | null;
+  /** Date the shipment was completed. */
   endDate: string | null;
   totalLines: number;
   bulkLines: number;
@@ -37,9 +39,18 @@ function parseDate(value: string | null | undefined): Date | null {
   return isValid(date) ? startOfDay(date) : null;
 }
 
-/** Prefer actual arrival; fall back to planned Bahrain ETA. */
-export function shipmentArrivalDate(shipment: SerializableShipment): Date | null {
-  return parseDate(shipment.actualBahrainEta) ?? parseDate(shipment.bahrainEta);
+/**
+ * Last Cont Rec Dt = latest Booking / arriving date among the shipment's containers.
+ */
+export function shipmentLastContRecDt(shipment: SerializableShipment): Date | null {
+  const bookings = shipment.bookings || [];
+  let latest: Date | null = null;
+  for (const booking of bookings) {
+    const date = parseDate(booking.bookingDate);
+    if (!date) continue;
+    if (!latest || date > latest) latest = date;
+  }
+  return latest;
 }
 
 /**
@@ -54,27 +65,26 @@ export function shipmentStartDate(shipment: SerializableShipment): Date | null {
   );
 }
 
-/** Expected / free-storage end: last storage day. */
+/** End Date = when the shipment was completed. */
 export function shipmentEndDate(shipment: SerializableShipment): Date | null {
-  return parseDate(shipment.lastStorageDay);
+  return parseDate(shipment.completedDate);
 }
 
-/** Sort key for recently completed: end → cleared → updated → arrival. */
+/** Sort key for recently completed: completed date → updated → last cont rec. */
 export function shipmentCompletedAt(shipment: SerializableShipment): Date | null {
   return (
     shipmentEndDate(shipment) ??
-    parseDate(shipment.actualClearedDate) ??
     parseDate(shipment.updatedAt) ??
-    shipmentArrivalDate(shipment)
+    shipmentLastContRecDt(shipment)
   );
 }
 
 export function pendingDaysSince(
-  arrival: Date | null,
+  from: Date | null,
   today: Date = startOfDay(new Date()),
 ): number | null {
-  if (!arrival) return null;
-  return Math.max(0, differenceInDays(startOfDay(today), startOfDay(arrival)));
+  if (!from) return null;
+  return Math.max(0, differenceInDays(startOfDay(today), startOfDay(from)));
 }
 
 export function formatProgressDate(value: string | null | undefined): string {
@@ -91,7 +101,7 @@ function toProgressRow(
   section: "active" | "completed",
   today: Date,
 ): ShipmentProgressRow {
-  const arrival = shipmentArrivalDate(shipment);
+  const lastContRecDt = shipmentLastContRecDt(shipment);
   const start = shipmentStartDate(shipment);
   const end = shipmentEndDate(shipment);
   return {
@@ -101,13 +111,13 @@ function toProgressRow(
     status: shipment.status as ProgressStatus,
     section,
     numContainers: Number(shipment.numContainers) || 0,
-    arrivalDate: toIsoDateString(arrival),
+    lastContRecDt: toIsoDateString(lastContRecDt),
     startDate: toIsoDateString(start),
     endDate: toIsoDateString(end),
     totalLines: Number(shipment.totalLines) || 0,
     bulkLines: Number(shipment.bulkLines) || 0,
     domLines: Number(shipment.domLines) || 0,
-    pendingDays: section === "active" ? pendingDaysSince(arrival, today) : null,
+    pendingDays: section === "active" ? pendingDaysSince(lastContRecDt, today) : null,
   };
 }
 
@@ -187,7 +197,7 @@ export async function exportProgressSummaryExcel(
     "Source",
     "Status",
     "Number of Containers",
-    "Shipment Arrival Date",
+    "Last Cont Rec Dt",
     "Start Date",
     "End Date",
     "Total Lines",
@@ -201,7 +211,7 @@ export async function exportProgressSummaryExcel(
     row.source,
     row.status,
     row.numContainers,
-    row.arrivalDate ? format(parseISO(row.arrivalDate), "dd MMM yyyy") : "",
+    row.lastContRecDt ? format(parseISO(row.lastContRecDt), "dd MMM yyyy") : "",
     row.startDate ? format(parseISO(row.startDate), "dd MMM yyyy") : "",
     row.endDate ? format(parseISO(row.endDate), "dd MMM yyyy") : "",
     row.totalLines,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import jsQR from "jsqr";
 
 type Result = {
@@ -20,6 +20,7 @@ const RESULT_MS = 6000;
 const RETRY_MS = 15_000;
 /** The same code read again by the camera within this time is ignored. */
 const SAME_CODE_MS = 8000;
+const IDLE_FINISH_MS = 350;
 
 /** US-layout character for the physical key a scanner "pressed" (independent of the PC's keyboard language). */
 const US_KEYS: Record<string, [string, string]> = {
@@ -48,6 +49,23 @@ function scannerChar(e: KeyboardEvent): string {
   const mapped = US_KEYS[code];
   if (mapped) return e.shiftKey ? mapped[1] : mapped[0];
   return e.key && e.key.length === 1 ? e.key : "";
+}
+
+/** Mask scanned payload for the gate display (security + readability). */
+export function maskScanValue(raw: string): string {
+  const clean = raw.replace(/[\r\n\t]/g, "").trim();
+  if (!clean) return "";
+  if (clean.length <= 8) return "X".repeat(clean.length);
+  const middle = Math.max(0, Math.min(28, clean.length - 8));
+  return `${clean.slice(0, 5)}${"X".repeat(middle)}${clean.slice(-3)}`;
+}
+
+function normalizeScanText(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, "").trim();
+}
+
+function extractStaffCode(raw: string): string | null {
+  return normalizeScanText(raw).match(STAFF_CODE)?.[0] ?? null;
 }
 
 function beep(ok: boolean) {
@@ -82,11 +100,16 @@ export function StationPanel({ site, gateKey }: { site: string; gateKey: string 
   const [focused, setFocused] = useState(true);
   const [reading, setReading] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
-  // A browser cannot see whether a USB / Bluetooth scanner is connected (it is just a keyboard),
-  // so the scanner counts as working only once a scan has actually arrived.
   const [scannerSeenAt, setScannerSeenAt] = useState<number | null>(null);
   const [testing, setTesting] = useState(false);
+  const [scanValue, setScanValue] = useState("");
+  const [scanMasked, setScanMasked] = useState("");
   const testingRef = useRef(false);
+  const captureRef = useRef<HTMLInputElement | null>(null);
+  const bufferRef = useRef("");
+  const lastKeyRef = useRef(0);
+  const idleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const altDigitsRef = useRef("");
   const [, setTick] = useState(0);
   const seenKey = `ekk.station.scannerSeen.${site}`;
 
@@ -103,10 +126,18 @@ export function StationPanel({ site, gateKey }: { site: string; gateKey: string 
     setScannerSeenAt(now);
   }, [seenKey]);
 
+  const focusCapture = useCallback(() => {
+    if (camera !== "off") return;
+    const el = captureRef.current;
+    if (!el) return;
+    if (document.activeElement !== el) el.focus({ preventScroll: true });
+  }, [camera]);
+
   const startTest = () => {
     testingRef.current = true;
     setTesting(true);
     window.focus();
+    focusCapture();
   };
   const video = useRef<HTMLVideoElement | null>(null);
   const clearTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -157,24 +188,73 @@ export function StationPanel({ site, gateKey }: { site: string; gateKey: string 
 
   const submit = useCallback(
     async (raw: string) => {
-      const code = raw.match(STAFF_CODE)?.[0];
+      const code = extractStaffCode(raw);
       if (!code) {
         show({ status: "REJECTED", message: "This is not an EKK staff QR code. Open My QR in the app." });
         return;
       }
       const seen = recent.current.get(code);
-      if (seen && Date.now() - seen < SAME_CODE_MS) return;
+      if (seen && Date.now() - seen < SAME_CODE_MS) {
+        show({
+          status: "DUPLICATE",
+          message: "Scan already received — wait a moment before scanning again.",
+        });
+        return;
+      }
       recent.current.set(code, Date.now());
       const scan = { code, scannedAt: new Date().toISOString() };
       try {
         const [r] = await post([scan]);
-        show(r);
+        show(r ?? { status: "REJECTED", message: "Not recorded." });
       } catch {
         writeQueue([...readQueue(), scan]);
         show({ status: "QUEUED", message: "No connection. The scan is saved and will be sent automatically." });
       }
     },
     [post, readQueue, show, writeQueue],
+  );
+
+  const clearCaptureField = useCallback(() => {
+    bufferRef.current = "";
+    setScanValue("");
+    setScanMasked("");
+    setReading(false);
+    if (captureRef.current) captureRef.current.value = "";
+  }, []);
+
+  const finishScan = useCallback(
+    (raw: string) => {
+      const text = normalizeScanText(raw);
+      clearCaptureField();
+      if (text.length < 4) return;
+      markScannerSeen();
+      setScanMasked(maskScanValue(text));
+      const code = extractStaffCode(text);
+      if (testingRef.current) {
+        testingRef.current = false;
+        setTesting(false);
+        const shown = text.length > 28 ? `${text.slice(0, 28)}…` : text;
+        show({
+          status: code ? "TEST" : "REJECTED",
+          message: code
+            ? "Scanner works. It read a staff QR code correctly (test only — nothing was recorded)."
+            : `The scanner works but sent “${shown}”, which is not an EKK staff QR code. Set the scanner to keyboard mode with US English layout.`,
+        });
+        return;
+      }
+      if (code) {
+        void submit(code);
+        return;
+      }
+      if (text.length >= 10) {
+        const shown = text.length > 28 ? `${text.slice(0, 28)}…` : text;
+        show({
+          status: "REJECTED",
+          message: `The scanner sent “${shown}” (${text.length} characters), which is not an EKK staff QR code. Set the scanner to keyboard mode with US English layout (not Alt codes or another language), then scan again.`,
+        });
+      }
+    },
+    [clearCaptureField, markScannerSeen, show, submit],
   );
 
   // Send scans that were saved while offline.
@@ -193,85 +273,94 @@ export function StationPanel({ site, gateKey }: { site: string; gateKey: string 
     return () => clearInterval(timer);
   }, [post, readQueue, writeQueue]);
 
-  // USB / Bluetooth scanners act as a keyboard: they type the code (usually followed by Enter).
-  // Characters are taken from the physical key (e.code), so an Arabic keyboard layout or
-  // Caps Lock on the gate PC cannot change what the scanner typed.
+  // Keep the capture field focused so wedge scanners always type into the app.
   useEffect(() => {
-    let buffer = "";
-    let last = 0;
-    let altDigits = "";
-    let idle: ReturnType<typeof setTimeout> | null = null;
-    // Never silent: text that arrived but is not a staff code is shown with how to fix the scanner.
-    const unreadable = (text: string) => {
-      const shown = text.length > 28 ? `${text.slice(0, 28)}…` : text;
-      show({
-        status: "REJECTED",
-        message: `The scanner sent “${shown}” (${text.length} characters), which is not an EKK staff QR code. Set the scanner to keyboard mode with US English layout (not Alt codes or another language), then scan again.`,
-      });
+    if (camera !== "off") return;
+    focusCapture();
+    const timer = setInterval(focusCapture, 1500);
+    const onPointer = () => focusCapture();
+    window.addEventListener("pointerdown", onPointer, true);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("pointerdown", onPointer, true);
     };
-    const finish = () => {
-      const text = buffer;
-      buffer = "";
-      setReading(false);
-      if (text.length < 4) return;
-      markScannerSeen();
-      const code = text.match(STAFF_CODE)?.[0];
-      if (testingRef.current) {
-        testingRef.current = false;
-        setTesting(false);
-        const shown = text.length > 28 ? `${text.slice(0, 28)}…` : text;
-        show({
-          status: code ? "TEST" : "REJECTED",
-          message: code
-            ? "Scanner works. It read a staff QR code correctly (test only — nothing was recorded)."
-            : `The scanner works but sent “${shown}”, which is not an EKK staff QR code. Set the scanner to keyboard mode with US English layout.`,
-        });
-        return;
-      }
-      if (code) void submit(code);
-      else if (text.length >= 10) unreadable(text);
+  }, [camera, focusCapture]);
+
+  // USB / Bluetooth scanners act as a keyboard. Prefer the dedicated capture input;
+  // also keep window capture as a fallback when another control briefly has focus.
+  useEffect(() => {
+    const appendChar = (ch: string) => {
+      if (!ch) return;
+      bufferRef.current += ch;
+      setScanValue(bufferRef.current);
+      setScanMasked(maskScanValue(bufferRef.current));
+      setReading(true);
+      if (idleRef.current) clearTimeout(idleRef.current);
+      idleRef.current = setTimeout(() => finishScan(bufferRef.current), IDLE_FINISH_MS);
     };
+
     const onKeyUp = (e: KeyboardEvent) => {
-      // Alt + number pad: some scanners type every character as its character code.
-      if (e.key === "Alt" && altDigits) {
-        const ch = String.fromCharCode(Number(altDigits));
-        altDigits = "";
-        if (ch >= " ") buffer += ch;
+      if (e.key === "Alt" && altDigitsRef.current) {
+        const ch = String.fromCharCode(Number(altDigitsRef.current));
+        altDigitsRef.current = "";
+        if (ch >= " ") appendChar(ch);
       }
     };
+
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      const inCapture = target === captureRef.current;
+      const inOtherField =
+        !!target &&
+        !inCapture &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+      if (inOtherField) return;
+
       const now = Date.now();
-      if (now - last > 1000) buffer = "";
-      last = now;
-      if (idle) clearTimeout(idle);
-      if (e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter") {
-        // Do not let the scanner's Enter press a focused button (Full screen, Use camera…).
-        if (buffer) e.preventDefault();
-        finish();
+      if (now - lastKeyRef.current > 1000) {
+        bufferRef.current = "";
+        setScanValue("");
+        setScanMasked("");
+      }
+      lastKeyRef.current = now;
+
+      const isTerminator =
+        e.key === "Enter" ||
+        e.key === "Tab" ||
+        e.code === "Enter" ||
+        e.code === "NumpadEnter" ||
+        e.code === "Tab";
+      if (isTerminator) {
+        if (bufferRef.current || inCapture) e.preventDefault();
+        if (idleRef.current) clearTimeout(idleRef.current);
+        // Buffer is authoritative (physical-key rebuild); fall back to the field for paste.
+        const field = captureRef.current?.value ?? "";
+        finishScan(bufferRef.current.length >= field.length ? bufferRef.current : field || bufferRef.current);
         return;
       }
+
       if (e.altKey && /^Numpad\d$/.test(e.code)) {
-        altDigits += e.code[6];
+        altDigitsRef.current += e.code[6];
         e.preventDefault();
-      } else {
-        const ch = scannerChar(e);
-        if (!ch) return;
-        buffer += ch;
+        return;
       }
-      setReading(true);
-      // Scanners without an Enter suffix: finish once typing pauses.
-      idle = setTimeout(finish, 300);
+
+      const ch = scannerChar(e);
+      if (!ch) return;
+      // Always drive the buffer from the physical key so keyboard language / Caps Lock
+      // cannot corrupt the code — including when the capture field is focused.
+      e.preventDefault();
+      appendChar(ch);
     };
+
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("keyup", onKeyUp, true);
     return () => {
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("keyup", onKeyUp, true);
-      if (idle) clearTimeout(idle);
+      if (idleRef.current) clearTimeout(idleRef.current);
     };
-  }, [submit, show, markScannerSeen]);
+  }, [finishScan]);
 
   // The scanner only reaches this page while its window has keyboard focus.
   useEffect(() => {
@@ -316,8 +405,14 @@ export function StationPanel({ site, gateKey }: { site: string; gateKey: string 
           try {
             if (detector) {
               const found = await detector.detect(v).catch(() => []);
-              const hit = found.map((f) => f.rawValue).find((t) => STAFF_CODE.test(t));
-              if (hit) void submit(hit);
+              const hit = found.map((f) => f.rawValue).find((t) => extractStaffCode(t));
+              if (hit) {
+                const code = extractStaffCode(hit);
+                if (code) {
+                  setScanMasked(maskScanValue(code));
+                  void submit(code);
+                }
+              }
               return;
             }
             const scale = Math.min(1, 1280 / Math.max(v.videoWidth, v.videoHeight));
@@ -325,7 +420,11 @@ export function StationPanel({ site, gateKey }: { site: string; gateKey: string 
             canvas.height = Math.round(v.videoHeight * scale);
             ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
             const found = jsQR(ctx.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height, { inversionAttempts: "attemptBoth" });
-            if (found?.data && STAFF_CODE.test(found.data)) void submit(found.data);
+            const code = found?.data ? extractStaffCode(found.data) : null;
+            if (code) {
+              setScanMasked(maskScanValue(code));
+              void submit(code);
+            }
           } finally {
             busy = false;
           }
@@ -341,6 +440,7 @@ export function StationPanel({ site, gateKey }: { site: string; gateKey: string 
       stream?.getTracks().forEach((t) => t.stop());
     };
   }, [camera, submit]);
+
   const tone =
     result?.status === "TEST"
       ? "bg-sky-600 text-white"
@@ -390,10 +490,68 @@ export function StationPanel({ site, gateKey }: { site: string; gateKey: string 
           />
         )}
       </div>
+
+      {camera === "off" && (
+        <div className="w-full rounded-2xl border border-white/15 bg-black/30 p-3 text-left">
+          <label htmlFor="gate-scan-capture" className="mb-1 block text-xs font-semibold uppercase tracking-wider text-white/55">
+            Scanned QR data
+          </label>
+          <input
+            id="gate-scan-capture"
+            ref={captureRef}
+            type="text"
+            inputMode="none"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            aria-label="Scanned QR data"
+            data-testid="gate-scan-capture"
+            value={scanValue}
+            onChange={(e) => {
+              const next = e.target.value;
+              bufferRef.current = next;
+              setScanValue(next);
+              setScanMasked(maskScanValue(next));
+              setReading(next.length > 0);
+              if (idleRef.current) clearTimeout(idleRef.current);
+              idleRef.current = setTimeout(() => finishScan(next), IDLE_FINISH_MS);
+            }}
+            onBlur={() => {
+              // Immediately reclaim focus so the next scan is not lost.
+              window.setTimeout(focusCapture, 0);
+            }}
+            className="w-full rounded-xl border border-white/20 bg-black/50 px-4 py-3 font-mono text-lg tracking-wide text-white outline-none ring-sky-400 focus:ring-2"
+            placeholder="Waiting for scanner…"
+            style={{ WebkitTextSecurity: "disc" } as CSSProperties}
+          />
+          <div className="mt-2 flex items-center justify-between gap-2 text-sm text-white/70">
+            <span data-testid="gate-scan-masked">
+              {scanMasked || "XXXXX — scan will appear here (masked)"}
+            </span>
+            {scanMasked && (
+              <button
+                type="button"
+                className="rounded-full border border-white/20 px-2 py-0.5 text-xs text-white/70 hover:bg-white/10"
+                onClick={() => {
+                  clearCaptureField();
+                  focusCapture();
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {!focused && camera === "off" && (
         <button
           type="button"
-          onClick={() => window.focus()}
+          onClick={() => {
+            window.focus();
+            focusCapture();
+          }}
           className="w-full animate-pulse rounded-2xl bg-amber-400 px-4 py-3 text-center text-lg font-semibold text-black"
         >
           Scanner not active — click anywhere on this screen
@@ -435,6 +593,7 @@ export function StationPanel({ site, gateKey }: { site: string; gateKey: string 
                 testingRef.current = false;
                 setTesting(false);
               } else startTest();
+              focusCapture();
             }}
             className="rounded-full border border-white/30 px-3 py-1 text-white/80 hover:bg-white/10"
           >

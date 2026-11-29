@@ -1,13 +1,10 @@
 
 "use client";
 
-import Link from "next/link";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import type { SerializableShipment, SerializableContainerBooking } from "@/lib/types";
+import type { SerializableShipment } from "@/lib/types";
 import { format, parseISO, differenceInDays, isToday, startOfDay } from 'date-fns';
-import { Badge } from "@/components/ui/badge";
-import { Fragment } from "react";
 
 type UpcomingBooking = {
     shipmentId: string;
@@ -126,7 +123,7 @@ export function RecentShipments({ shipments }: { shipments: SerializableShipment
             {shipments.length > 0 && (
                 <div className="p-4 border-t">
                     <Button variant="outline" className="w-full" asChild>
-                        <Link href="/dashboard/shipments">View all shipments</Link>
+                        <a href="/dashboard/shipments">View all shipments</a>
                     </Button>
                 </div>
             )}

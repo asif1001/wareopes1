@@ -21,6 +21,7 @@ const createShipment = (overrides: Partial<any>) => {
     whEtaConfirmedByLogistics: null,
     cleared: true,
     actualClearedDate: null,
+    completedDate: null,
     totalCases: 10,
     domLines: 0,
     bulkLines: 0,

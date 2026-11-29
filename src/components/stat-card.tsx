@@ -15,13 +15,21 @@ export function StatCard({ card }: { card: StatCardType }) {
       </CardHeader>
       <CardContent>
         <div className="text-2xl font-bold">{value}</div>
-        <div className="flex items-center gap-1 text-xs text-muted-foreground">
-          <span className={cn("flex items-center gap-1", isIncrease ? "text-green-600" : "text-red-600")}>
-            {isIncrease ? <ArrowUpRight className="h-4 w-4" /> : <ArrowDownRight className="h-4 w-4" />}
-            {change}
-          </span>
-          <span>from last month</span>
-        </div>
+        {change ? (
+          <div className="flex items-center gap-1 text-xs text-muted-foreground">
+            {change === "Live" || change.includes("Arrived") || change.includes("From today") ? (
+              <span>{change}</span>
+            ) : (
+              <>
+                <span className={cn("flex items-center gap-1", isIncrease ? "text-green-600" : "text-red-600")}>
+                  {isIncrease ? <ArrowUpRight className="h-4 w-4" /> : <ArrowDownRight className="h-4 w-4" />}
+                  {change}
+                </span>
+                <span>from last month</span>
+              </>
+            )}
+          </div>
+        ) : null}
       </CardContent>
     </Card>
   );

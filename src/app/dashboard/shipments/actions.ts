@@ -3,8 +3,8 @@
 
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { addShipment, updateShipment, isInvoiceUnique, updateShipmentBookings, deleteShipment, getShipmentsByDateRange } from "@/lib/firebase/firestore";
-import type { Shipment, Container, ContainerBooking, SerializableShipment } from "@/lib/types";
+import { addShipment, updateShipment, isInvoiceUnique, updateShipmentBookings, deleteShipment, getShipmentsByDateRange, getShipmentById } from "@/lib/firebase/firestore";
+import type { Shipment, Container, ContainerBooking, SerializableShipment, ShipmentStatusChange } from "@/lib/types";
 import { format } from "date-fns";
 import { actionDenied, getAccess } from '@/lib/permissions/server';
 
@@ -25,6 +25,7 @@ const shipmentSchema = z.object({
     branch: z.string().optional(),
     cleared: z.string().transform(val => val === 'true'),
     actualClearedDate: z.string().optional().nullable(),
+    completedDate: z.string().optional().nullable(),
     totalCases: z.coerce.number().int().min(0, "Total Cases must be a non-negative number."),
     domLines: z.coerce.number().int().min(0, "DOM Lines must be a non-negative number."),
     bulkLines: z.coerce.number().int().min(0, "Bulk Lines must be a non-negative number."),
@@ -38,6 +39,14 @@ const shipmentSchema = z.object({
 }, {
     message: "Actual Cleared Date is required when Cleared is 'Yes'",
     path: ["actualClearedDate"],
+}).refine(data => {
+    if (data.status === 'Completed' && !data.completedDate) {
+        return false;
+    }
+    return true;
+}, {
+    message: "Completed date is required when status is Completed",
+    path: ["completedDate"],
 });
 
 
@@ -83,6 +92,7 @@ export async function saveShipmentAction(
             whEtaRequestedByParts: data.whEtaRequestedByParts ? new Date(data.whEtaRequestedByParts) : null,
             whEtaConfirmedByLogistics: data.whEtaConfirmedByLogistics ? new Date(data.whEtaConfirmedByLogistics) : null,
             actualClearedDate: data.actualClearedDate ? new Date(data.actualClearedDate) : null,
+            completedDate: data.completedDate ? new Date(data.completedDate) : null,
             numContainers,
             totalLines,
             createdBy: currentUserName,
@@ -95,12 +105,38 @@ export async function saveShipmentAction(
         }
 
         if (shipmentId) {
+            const previous = await getShipmentById(shipmentId);
+            if (previous && previous.status !== shipmentData.status) {
+                const priorHistory: ShipmentStatusChange[] = (previous.statusHistory || []).map((entry) => ({
+                    at: new Date(entry.at),
+                    by: entry.by,
+                    from: entry.from,
+                    to: entry.to,
+                }));
+                shipmentData.statusHistory = [
+                    ...priorHistory,
+                    {
+                        at: new Date(),
+                        by: currentUserName,
+                        from: previous.status,
+                        to: shipmentData.status,
+                    },
+                ].slice(-100);
+            } else if (previous?.statusHistory?.length) {
+                shipmentData.statusHistory = previous.statusHistory.map((entry) => ({
+                    at: new Date(entry.at),
+                    by: entry.by,
+                    from: entry.from,
+                    to: entry.to,
+                }));
+            }
             await updateShipment(shipmentId, shipmentData);
         } else {
             await addShipment(shipmentData);
         }
 
         revalidatePath("/dashboard/shipments");
+        revalidatePath("/dashboard");
         return { success: true, error: null };
     } catch (e: any) {
         console.error(e);

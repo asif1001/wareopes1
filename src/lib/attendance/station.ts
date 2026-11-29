@@ -118,7 +118,9 @@ async function recordOne(db: Db, site: Geofence, code: string, at: Date, now: Da
       sentAt: now.toISOString(),
       events: [
         {
-          clientEventId: `st_${badge.slot}_${staff.id}`.slice(0, 64),
+          // Include type + epoch seconds so a later OUT (or a re-scan after the
+          // 2-minute gate debounce) never collides with an earlier event id.
+          clientEventId: `st_${type}_${Math.floor(at.getTime() / 1000)}_${staff.id}`.slice(0, 64),
           type,
           source: "STATION",
           trigger: "STATION_SCAN",

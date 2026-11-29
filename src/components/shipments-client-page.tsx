@@ -174,7 +174,7 @@ function ProgressRowCells({ row }: { row: ShipmentProgressRow }) {
       </TableCell>
       <TableCell>{row.source}</TableCell>
       <TableCell className="text-right tabular-nums">{row.numContainers}</TableCell>
-      <TableCell>{formatProgressDate(row.arrivalDate)}</TableCell>
+      <TableCell>{formatProgressDate(row.lastContRecDt)}</TableCell>
       <TableCell>{formatProgressDate(row.startDate)}</TableCell>
       <TableCell>{formatProgressDate(row.endDate)}</TableCell>
       <TableCell className="text-right tabular-nums">{row.totalLines}</TableCell>
@@ -226,7 +226,7 @@ function ProgressSummaryTable({
             <TableHead>Shipment No.</TableHead>
             <TableHead>Source</TableHead>
             <TableHead className="text-right">Containers</TableHead>
-            <TableHead>Arrival Date</TableHead>
+            <TableHead>Last Cont Rec Dt</TableHead>
             <TableHead>Start Date</TableHead>
             <TableHead>End Date</TableHead>
             <TableHead className="text-right">Total Lines</TableHead>
@@ -498,10 +498,10 @@ export function ShipmentsClientPage({
                 <div className="space-y-1.5">
                   <CardTitle>Progress overview</CardTitle>
                   <CardDescription>
-                    Arrived and WIP shipments, plus the last 5 completed. Includes source.
-                    Arrival uses Actual Bahrain ETA (or Bahrain ETA). Start uses Actual
-                    Cleared Date (or W/H ETA). End uses Last Storage Date. Pending Days
-                    counts from arrival to today for open shipments.
+                    Arrived and WIP shipments, plus the last 5 completed. Last Cont Rec Dt
+                    is the latest container booking/arriving date. End Date is the
+                    completed date entered when status is set to Completed. Pending Days
+                    counts from Last Cont Rec Dt to today for open shipments.
                   </CardDescription>
                 </div>
                 <Button

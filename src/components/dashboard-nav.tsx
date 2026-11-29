@@ -215,7 +215,7 @@ export function DashboardNav() {
                                 isActive={pathname === item.href}
                                 tooltip={{children: item.label}}
                             >
-                                <Link href={item.href === "/dashboard/tasks" ? "/dashboard/tasks#active" : (item.href === "/dashboard/maintenance" ? "/dashboard/maintenance#expiring" : item.href)}>
+                                <Link href={item.href} prefetch={false}>
                                     <item.icon />
                                     <span className="flex items-center gap-2">
                                         {item.label}

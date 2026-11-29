@@ -54,6 +54,7 @@ const createShipment = (overrides: Partial<any> = {}) => ({
   whEtaConfirmedByLogistics: "2026-11-23T00:00:00.000Z",
   cleared: true,
   actualClearedDate: "2026-11-21T00:00:00.000Z",
+  completedDate: null,
   totalCases: 120,
   domLines: 8,
   bulkLines: 2,

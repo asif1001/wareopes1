@@ -234,6 +234,7 @@ export function ShipmentDetailModal({
               value={shipment.cleared ? "Yes" : "No"}
             />
             <Field label="Actual cleared date" value={fmtDate(shipment.actualClearedDate)} />
+            <Field label="Completed date" value={fmtDate(shipment.completedDate)} />
           </div>
         </Section>
 

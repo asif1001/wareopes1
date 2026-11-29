@@ -65,6 +65,7 @@ function docToShipment(doc: any): SerializableShipment {
       whEtaConfirmedByLogistics: toISOString(data.whEtaConfirmedByLogistics) || null,
       cleared: data.cleared,
       actualClearedDate: toISOString(data.actualClearedDate) || null,
+      completedDate: toISOString(data.completedDate) || null,
       totalCases: data.totalCases,
       domLines: data.domLines,
       bulkLines: data.bulkLines,
@@ -72,6 +73,16 @@ function docToShipment(doc: any): SerializableShipment {
       generalRemark: data.generalRemark,
       remark: data.remark,
       bookings: bookings,
+      statusHistory: Array.isArray(data.statusHistory)
+        ? data.statusHistory
+            .map((entry: any) => ({
+              at: toISOString(entry?.at) || "",
+              by: String(entry?.by || ""),
+              from: entry?.from as any,
+              to: entry?.to as any,
+            }))
+            .filter((entry: any) => entry.at && entry.from && entry.to)
+        : [],
       monthYear: data.monthYear,
       createdAt: toISOString(data.createdAt)!,
       updatedAt: toISOString(data.updatedAt)!,
@@ -79,6 +90,20 @@ function docToShipment(doc: any): SerializableShipment {
       updatedBy: data.updatedBy,
       productionUploaded: !!data.productionUploaded,
     };
+}
+
+export async function getShipmentById(id: string): Promise<SerializableShipment | null> {
+  if (!id) return null;
+  if (typeof window === "undefined") {
+    const { getAdminDb } = await import("./admin");
+    const adb = await getAdminDb();
+    const snap = await adb.collection("shipments").doc(id).get();
+    if (!snap.exists) return null;
+    return docToShipment(snap);
+  }
+  const snap = await getDoc(doc(db, "shipments", id));
+  if (!snap.exists()) return null;
+  return docToShipment(snap);
 }
 
 export async function getShipments(): Promise<SerializableShipment[]> {
@@ -220,27 +245,51 @@ export async function updateShipment(id: string, shipment: Partial<Omit<Shipment
 
 export async function updateShipmentBookings(id: string, bookings: ContainerBooking[]) {
     const clearedDate = new Date();
-    if (typeof window === 'undefined') {
-        const { getAdminDb } = await import('./admin');
-        const adb = await getAdminDb();
-        await adb.collection('shipments').doc(id).update({
-            bookings,
-            cleared: true,
-            status: 'Arrived',
-            actualClearedDate: clearedDate,
-            actualBahrainEta: clearedDate,
-            monthYear: format(clearedDate, 'MMM yy'),
-            updatedAt: new Date(),
-        });
-        return;
-    }
-    await updateDoc(doc(db, 'shipments', id), {
+    const previous = await getShipmentById(id);
+    const statusHistory =
+      previous && previous.status !== "Arrived"
+        ? [
+            ...(previous.statusHistory || []).map((entry) => ({
+              at: new Date(entry.at),
+              by: entry.by || "system",
+              from: entry.from,
+              to: entry.to,
+            })),
+            {
+              at: clearedDate,
+              by: "system",
+              from: previous.status,
+              to: "Arrived" as const,
+            },
+          ].slice(-100)
+        : previous?.statusHistory?.map((entry) => ({
+            at: new Date(entry.at),
+            by: entry.by || "system",
+            from: entry.from,
+            to: entry.to,
+          }));
+
+    const payload: any = {
         bookings,
         cleared: true,
         status: 'Arrived',
         actualClearedDate: clearedDate,
         actualBahrainEta: clearedDate,
         monthYear: format(clearedDate, 'MMM yy'),
+    };
+    if (statusHistory) payload.statusHistory = statusHistory;
+
+    if (typeof window === 'undefined') {
+        const { getAdminDb } = await import('./admin');
+        const adb = await getAdminDb();
+        await adb.collection('shipments').doc(id).update({
+            ...payload,
+            updatedAt: new Date(),
+        });
+        return;
+    }
+    await updateDoc(doc(db, 'shipments', id), {
+        ...payload,
         updatedAt: serverTimestamp(),
     });
 }
@@ -786,58 +835,68 @@ export async function getClearedShipmentsMonthlySummary(): Promise<ClearedShipme
             docs = shipmentSnapshot.docs;
         }
 
-        const monthlySummary: Record<string, { domLines: number; bulkLines: number }> = {};
-        const weeklySummary: Record<string, { domLines: number; bulkLines: number }> = {};
-        const yearlySummary: Record<string, { domLines: number; bulkLines: number }> = {};
+        type PeriodAgg = { shipments: number; domLines: number; bulkLines: number };
+        const emptyAgg = (): PeriodAgg => ({ shipments: 0, domLines: 0, bulkLines: 0 });
+        const monthlySummary: Record<string, PeriodAgg> = {};
+        const weeklySummary: Record<string, PeriodAgg> = {};
+        const yearlySummary: Record<string, PeriodAgg> = {};
         const sourceSummary: Record<string, number> = {};
         const bySource = {
-            monthly: {} as Record<string, Record<string, { domLines: number; bulkLines: number }>>,
-            weekly: {} as Record<string, Record<string, { domLines: number; bulkLines: number }>>,
-            yearly: {} as Record<string, Record<string, { domLines: number; bulkLines: number }>>
+            monthly: {} as Record<string, Record<string, PeriodAgg>>,
+            weekly: {} as Record<string, Record<string, PeriodAgg>>,
+            yearly: {} as Record<string, Record<string, PeriodAgg>>
         };
 
         docs.forEach((doc: any) => {
             const data = typeof doc.data === 'function' ? doc.data() : doc;
-            const clearedDate = data.actualClearedDate?.toDate();
+            const clearedDate = data.actualClearedDate?.toDate?.()
+              || (data.actualClearedDate instanceof Date ? data.actualClearedDate : null)
+              || (typeof data.actualClearedDate === 'string' ? new Date(data.actualClearedDate) : null);
 
-            if (clearedDate) {
+            if (clearedDate && !Number.isNaN(clearedDate.getTime())) {
                 const dom = Number(data.domLines || 0);
                 const bulk = Number(data.bulkLines || 0);
                 const total = dom + bulk;
                 const source = data.source || 'Unknown';
                 
-                sourceSummary[source] = (sourceSummary[source] ?? 0) + total;
+                sourceSummary[source] = (sourceSummary[source] ?? 0) + 1;
 
                 // Month
                 const monthKey = format(clearedDate, "MMM yy");
-                if (!monthlySummary[monthKey]) monthlySummary[monthKey] = { domLines: 0, bulkLines: 0 };
+                if (!monthlySummary[monthKey]) monthlySummary[monthKey] = emptyAgg();
+                monthlySummary[monthKey].shipments += 1;
                 monthlySummary[monthKey].domLines += dom;
                 monthlySummary[monthKey].bulkLines += bulk;
                 
                 if (!bySource.monthly[source]) bySource.monthly[source] = {};
-                if (!bySource.monthly[source][monthKey]) bySource.monthly[source][monthKey] = { domLines: 0, bulkLines: 0 };
+                if (!bySource.monthly[source][monthKey]) bySource.monthly[source][monthKey] = emptyAgg();
+                bySource.monthly[source][monthKey].shipments += 1;
                 bySource.monthly[source][monthKey].domLines += dom;
                 bySource.monthly[source][monthKey].bulkLines += bulk;
 
                 // Week
                 const weekKey = formatWeek(clearedDate);
-                if (!weeklySummary[weekKey]) weeklySummary[weekKey] = { domLines: 0, bulkLines: 0 };
+                if (!weeklySummary[weekKey]) weeklySummary[weekKey] = emptyAgg();
+                weeklySummary[weekKey].shipments += 1;
                 weeklySummary[weekKey].domLines += dom;
                 weeklySummary[weekKey].bulkLines += bulk;
 
                 if (!bySource.weekly[source]) bySource.weekly[source] = {};
-                if (!bySource.weekly[source][weekKey]) bySource.weekly[source][weekKey] = { domLines: 0, bulkLines: 0 };
+                if (!bySource.weekly[source][weekKey]) bySource.weekly[source][weekKey] = emptyAgg();
+                bySource.weekly[source][weekKey].shipments += 1;
                 bySource.weekly[source][weekKey].domLines += dom;
                 bySource.weekly[source][weekKey].bulkLines += bulk;
 
                 // Year
                 const yearKey = String(getYear(clearedDate));
-                if (!yearlySummary[yearKey]) yearlySummary[yearKey] = { domLines: 0, bulkLines: 0 };
+                if (!yearlySummary[yearKey]) yearlySummary[yearKey] = emptyAgg();
+                yearlySummary[yearKey].shipments += 1;
                 yearlySummary[yearKey].domLines += dom;
                 yearlySummary[yearKey].bulkLines += bulk;
 
                 if (!bySource.yearly[source]) bySource.yearly[source] = {};
-                if (!bySource.yearly[source][yearKey]) bySource.yearly[source][yearKey] = { domLines: 0, bulkLines: 0 };
+                if (!bySource.yearly[source][yearKey]) bySource.yearly[source][yearKey] = emptyAgg();
+                bySource.yearly[source][yearKey].shipments += 1;
                 bySource.yearly[source][yearKey].domLines += dom;
                 bySource.yearly[source][yearKey].bulkLines += bulk;
             }

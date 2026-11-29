@@ -91,6 +91,7 @@ const parseShipmentData = (shipment?: SerializableShipment): ShipmentFormData | 
         whEtaConfirmedByLogistics: parseDate(shipment.whEtaConfirmedByLogistics),
         cleared: shipment.cleared,
         actualClearedDate: parseDate(shipment.actualClearedDate),
+        completedDate: parseDate(shipment.completedDate),
         totalCases: shipment.totalCases,
         domLines: shipment.domLines,
         bulkLines: shipment.bulkLines,
@@ -166,6 +167,9 @@ export function ShipmentForm({
     branches: Branch[];
 }) {
     const [open, setOpen] = useState(false);
+    const [completePromptOpen, setCompletePromptOpen] = useState(false);
+    const [completePromptDate, setCompletePromptDate] = useState<Date | undefined>(new Date());
+    const [statusBeforeComplete, setStatusBeforeComplete] = useState<ShipmentStatus>("WIP");
     const [actionState, formAction] = useActionState(saveShipmentAction, { success: false, error: null });
     const { toast } = useToast();
     const { user, refreshUser } = useAuth();
@@ -187,6 +191,7 @@ export function ShipmentForm({
             billOfLading: '',
             containers: [{ id: '1', size: "40ft", quantity: 1 }],
             cleared: false,
+            completedDate: null,
             totalCases: 0,
             domLines: 0,
             bulkLines: 0,
@@ -238,6 +243,7 @@ export function ShipmentForm({
                 billOfLading: '',
                 containers: [{ id: '1', size: "40ft", quantity: 1 }],
                 cleared: false,
+                completedDate: null,
                 totalCases: 0,
                 domLines: 0,
                 bulkLines: 0,
@@ -303,6 +309,7 @@ export function ShipmentForm({
                     <input type="hidden" name="whEtaRequestedByParts" value={getISODateString(form.watch('whEtaRequestedByParts'))} />
                     <input type="hidden" name="whEtaConfirmedByLogistics" value={getISODateString(form.watch('whEtaConfirmedByLogistics'))} />
                     <input type="hidden" name="actualClearedDate" value={getISODateString(form.watch('actualClearedDate'))} />
+                    <input type="hidden" name="completedDate" value={getISODateString(form.watch('completedDate'))} />
 
                     <input type="hidden" name="source" value={form.watch('source') || ''} />
                     <input type="hidden" name="status" value={form.watch('status') || 'Not Arrived'} />
@@ -417,7 +424,23 @@ export function ShipmentForm({
                                     <div className="space-y-2">
                                         <Label>Status*</Label>
                                         <Controller name="status" control={form.control} render={({ field }) => (
-                                            <Select onValueChange={field.onChange} defaultValue={field.value} name={field.name}>
+                                            <Select
+                                                value={field.value}
+                                                onValueChange={(value) => {
+                                                    if (value === "Completed" && field.value !== "Completed") {
+                                                        setStatusBeforeComplete(field.value || "WIP");
+                                                        setCompletePromptDate(
+                                                            form.getValues("completedDate") || new Date()
+                                                        );
+                                                        setCompletePromptOpen(true);
+                                                        return;
+                                                    }
+                                                    if (value !== "Completed") {
+                                                        form.setValue("completedDate", null);
+                                                    }
+                                                    field.onChange(value);
+                                                }}
+                                            >
                                                 <SelectTrigger><SelectValue placeholder="Select a status" /></SelectTrigger>
                                                 <SelectContent>
                                                     <SelectItem value="Not Arrived">Not Arrived</SelectItem>
@@ -432,7 +455,7 @@ export function ShipmentForm({
                                     <div className="space-y-2">
                                         <Label htmlFor="branch">Branch</Label>
                                         <Controller name="branch" control={form.control} render={({ field }) => (
-                                            <Select onValueChange={field.onChange} defaultValue={field.value} name={field.name}>
+                                            <Select onValueChange={field.onChange} value={field.value || undefined}>
                                                 <SelectTrigger><SelectValue placeholder="Select a branch" /></SelectTrigger>
                                                 <SelectContent>
                                                     {branches?.map(b => <SelectItem key={b.id} value={b.id}>{b.name} ({b.code})</SelectItem>)}
@@ -455,6 +478,14 @@ export function ShipmentForm({
                                             })()
                                         )}
                                     </div>
+                                    {watchStatus === "Completed" ? (
+                                        <DatePickerField
+                                            name="completedDate"
+                                            control={form.control}
+                                            label="Completed Date"
+                                            required
+                                        />
+                                    ) : null}
                                 </CardContent>
                             </Card>
                              <Card>
@@ -485,6 +516,79 @@ export function ShipmentForm({
                 </DialogFooter>
                 </form>
             </DialogContent>
+
+            <AlertDialog
+                open={completePromptOpen}
+                onOpenChange={(next) => {
+                    setCompletePromptOpen(next);
+                    if (!next && form.getValues("status") !== "Completed") {
+                        form.setValue("status", statusBeforeComplete);
+                    }
+                }}
+            >
+                <AlertDialogContent>
+                    <AlertDialogHeader>
+                        <AlertDialogTitle>When was this shipment completed?</AlertDialogTitle>
+                        <AlertDialogDescription>
+                            Enter the date the shipment was finished. This is saved as the End Date on the Progress tab.
+                        </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <div className="py-2">
+                        <Popover>
+                            <PopoverTrigger asChild>
+                                <Button
+                                    variant="outline"
+                                    className={cn(
+                                        "w-full justify-start text-left font-normal",
+                                        !completePromptDate && "text-muted-foreground"
+                                    )}
+                                >
+                                    <CalendarIcon className="mr-2 h-4 w-4" />
+                                    {completePromptDate
+                                        ? format(completePromptDate, "PPP")
+                                        : "Pick a date"}
+                                </Button>
+                            </PopoverTrigger>
+                            <PopoverContent className="w-auto p-0">
+                                <Calendar
+                                    mode="single"
+                                    selected={completePromptDate}
+                                    onSelect={(date) => setCompletePromptDate(date)}
+                                    initialFocus
+                                />
+                            </PopoverContent>
+                        </Popover>
+                    </div>
+                    <AlertDialogFooter>
+                        <AlertDialogCancel
+                            onClick={() => {
+                                form.setValue("status", statusBeforeComplete);
+                                setCompletePromptOpen(false);
+                            }}
+                        >
+                            Cancel
+                        </AlertDialogCancel>
+                        <AlertDialogAction
+                            onClick={(e) => {
+                                if (!completePromptDate) {
+                                    e.preventDefault();
+                                    toast({
+                                        title: "Completed date required",
+                                        description: "Pick the date this shipment was completed.",
+                                        variant: "destructive",
+                                    });
+                                    return;
+                                }
+                                form.setValue("completedDate", completePromptDate);
+                                form.setValue("status", "Completed");
+                                setCompletePromptOpen(false);
+                            }}
+                        >
+                            Confirm
+                        </AlertDialogAction>
+                    </AlertDialogFooter>
+                </AlertDialogContent>
+            </AlertDialog>
         </Dialog>
     );
 }
@@ -503,6 +607,7 @@ export type ShipmentFormData = {
   whEtaConfirmedByLogistics?: Date | null;
   cleared: boolean;
   actualClearedDate?: Date | null;
+  completedDate?: Date | null;
   totalCases: number;
   domLines: number;
   bulkLines: number;

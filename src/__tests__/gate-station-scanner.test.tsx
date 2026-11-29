@@ -1,6 +1,6 @@
-import { act, fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { StationPanel } from "@/app/gate/station-panel";
+import { StationPanel, maskScanValue } from "@/app/gate/station-panel";
 
 const CODE = "EKKB1.AbCdEfGhIjKlMnOpQ_rS.59512345.Ab-dEfGhIjKlMnOpQrStUv";
 
@@ -41,6 +41,20 @@ describe("gate station scanner input", () => {
 
   const sentCode = () => JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body)).scans[0].code;
 
+  it("masks scanned values for display", () => {
+    expect(maskScanValue("ABCDEFGH")).toBe("XXXXXXXX");
+    expect(maskScanValue("ABCDEFGHIJKLMNOP")).toMatch(/^ABCDE/);
+    expect(maskScanValue("ABCDEFGHIJKLMNOP")).toContain("X");
+    expect(maskScanValue("ABCDEFGHIJKLMNOP")).toMatch(/NOP$/);
+    expect(maskScanValue("")).toBe("");
+  });
+
+  it("shows a masked capture field under the scanner box", () => {
+    render(<StationPanel site="site1" gateKey="key1" />);
+    expect(screen.getByTestId("gate-scan-capture")).toBeTruthy();
+    expect(screen.getByTestId("gate-scan-masked").textContent).toMatch(/XXXXX/);
+  });
+
   it("reads the code on an Arabic keyboard layout and without an Enter suffix", async () => {
     render(<StationPanel site="site1" gateKey="key1" />);
     await act(async () => {
@@ -56,6 +70,16 @@ describe("gate station scanner input", () => {
     await act(async () => {
       for (const e of scannerEvents(CODE, (ch) => ch)) window.dispatchEvent(e);
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }));
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentCode()).toBe(CODE);
+  });
+
+  it("reads the code when the scanner ends with Tab", async () => {
+    render(<StationPanel site="site1" gateKey="key1" />);
+    await act(async () => {
+      for (const e of scannerEvents(CODE, (ch) => ch)) window.dispatchEvent(e);
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true }));
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(sentCode()).toBe(CODE);
@@ -113,5 +137,16 @@ describe("gate station scanner input", () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
     const view = render(<StationPanel site="site1" gateKey="key1" />);
     expect(view.getByText(/Scanner not active — click anywhere/)).toBeTruthy();
+  });
+
+  it("records attendance automatically from the capture field without extra clicks", async () => {
+    render(<StationPanel site="site1" gateKey="key1" />);
+    const input = screen.getByTestId("gate-scan-capture") as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { value: CODE } });
+      vi.advanceTimersByTime(400);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentCode()).toBe(CODE);
   });
 });
