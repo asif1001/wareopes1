@@ -15,16 +15,18 @@ import { signSession, verifySession } from "@/lib/session";
 const V2 = PERMISSIONS_VERSION;
 
 describe("registry", () => {
-  it("lists Attendance and Warehouse 3D as new modules", () => {
+  it("lists Attendance, Staff Status and Warehouse 3D as new modules", () => {
     const fresh = MODULES.filter((m) => m.isNew).map((m) => m.key);
-    expect(fresh).toEqual(expect.arrayContaining(["attendance", "warehouse"]));
+    expect(fresh).toEqual(expect.arrayContaining(["attendance", "staff_status", "warehouse"]));
     expect(MODULES.find((m) => m.key === "attendance")?.actions).toContain("approve");
+    expect(MODULES.find((m) => m.key === "staff_status")?.paths).toContain("/dashboard/staff-status");
   });
 
   it("maps paths to the owning module", () => {
     expect(moduleForPath("/dashboard")?.key).toBe("dashboard");
     expect(moduleForPath("/dashboard/warehouse")?.key).toBe("warehouse");
     expect(moduleForPath("/dashboard/attendance/anything")?.key).toBe("attendance");
+    expect(moduleForPath("/dashboard/staff-status")?.key).toBe("staff_status");
     expect(moduleForPath("/dashboard/dispatch")?.key).toBe("dispatches");
     expect(moduleForPath("/dashboard/unknown-future-page")).toBeNull();
   });

@@ -41,6 +41,7 @@ export type ModuleKey =
   | "feedback"
   | "reports"
   | "attendance"
+  | "staff_status"
   | "settings"
   | "user_management";
 
@@ -126,6 +127,15 @@ export const MODULES: ModuleDef[] = [
     description: "Contract staff GPS attendance, overtime approval, corrections, month reports (new feature)",
     actions: ["view", "add", "edit", "delete", "approve", "export"],
     paths: ["/dashboard/attendance"],
+    isNew: true,
+  },
+  {
+    key: "staff_status",
+    label: "Staff Status",
+    group: "People",
+    description: "Supervisor form for staff absent, on vacation, or unavailable (separate from attendance)",
+    actions: ["view", "add", "edit", "delete", "export"],
+    paths: ["/dashboard/staff-status"],
     isNew: true,
   },
   {

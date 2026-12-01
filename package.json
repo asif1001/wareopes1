@@ -59,6 +59,8 @@
     "firebase-admin": "^13.5.0",
     "framer-motion": "^12.23.26",
     "genkit": "^1.27.0",
+    "jspdf": "^4.2.1",
+    "jspdf-autotable": "^5.0.9",
     "jsqr": "^1.4.0",
     "lucide-react": "^0.475.0",
     "nanoid": "^5.1.6",
