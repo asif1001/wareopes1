@@ -4,9 +4,10 @@ export const fetchCache = "force-no-store";
 
 import { DashboardHeader } from "@/components/dashboard-header";
 import { StaffStatusClientPage } from "@/components/staff-status-client-page";
+import { emptyManpowerTotals } from "@/lib/staff-status/manpower";
 import { can } from "@/lib/permissions/resolve";
 import { guardPage } from "@/lib/permissions/server";
-import { listStaffStatusEntries } from "./actions";
+import { getManpowerConfig, listStaffStatusEntries } from "./actions";
 
 function todayIso() {
   const d = new Date();
@@ -16,8 +17,10 @@ function todayIso() {
 export default async function StaffStatusPage() {
   const access = await guardPage("staff_status");
   const date = todayIso();
-  const listed = await listStaffStatusEntries(date);
+  const [listed, manpower] = await Promise.all([listStaffStatusEntries(date), getManpowerConfig(date)]);
   const entries = listed.success ? listed.entries : [];
+  const totals = manpower.success ? manpower.totals : emptyManpowerTotals();
+  const effectiveFrom = manpower.success ? manpower.effectiveFrom : null;
 
   return (
     <div className="flex h-full flex-col">
@@ -31,6 +34,8 @@ export default async function StaffStatusPage() {
         <StaffStatusClientPage
           initialDate={date}
           initialEntries={entries}
+          initialManpower={totals}
+          initialManpowerEffectiveFrom={effectiveFrom}
           currentUserId={access.userId}
           isAdmin={access.isAdmin}
           canAdd={can(access, "staff_status", "add")}

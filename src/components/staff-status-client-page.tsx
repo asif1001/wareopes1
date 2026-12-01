@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
-import { Download, History, Lock, Plus, Save, Trash2 } from "lucide-react";
+import { Download, History, Lock, Plus, Save, Settings, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -13,22 +13,30 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
-import { deleteStaffStatusEntry, listStaffStatusEntries, saveStaffStatusEntries } from "@/app/dashboard/staff-status/actions";
+import {
+  deleteStaffStatusEntry,
+  getManpowerConfig,
+  listStaffStatusEntries,
+  listStaffStatusEntriesRange,
+  saveStaffStatusEntries,
+} from "@/app/dashboard/staff-status/actions";
 import { fieldLabel, formatHistoryWhen } from "@/lib/staff-status/audit";
 import { canDeleteStaffStatusEntry, canEditStaffStatusEntry } from "@/lib/staff-status/ownership";
+import { buildManpowerDashboard, type ManpowerTotals } from "@/lib/staff-status/manpower";
 import {
-  buildDailyAbsenceReport,
-  downloadAbsenceReportCsv,
-  downloadAbsenceReportExcel,
-  downloadAbsenceReportPdf,
-  formatReportDate,
-} from "@/lib/staff-status/report";
+  downloadManpowerReportCsv,
+  downloadManpowerReportExcel,
+  downloadManpowerReportPdf,
+} from "@/lib/staff-status/export-report";
+import { formatReportDate, formatReportPeriod } from "@/lib/staff-status/report";
 import {
   STAFF_STATUS_REASONS,
   STAFF_STATUS_WAREHOUSES,
   type StaffStatusEntry,
   type StaffStatusInput,
 } from "@/lib/staff-status/types";
+import { AvailabilityCard } from "@/components/staff-status/availability-card";
+import { ConfigureManpowerModal } from "@/components/staff-status/configure-manpower-modal";
 
 type DraftRow = StaffStatusInput & {
   key: string;
@@ -86,6 +94,8 @@ const cellInput =
 type Props = {
   initialDate: string;
   initialEntries: StaffStatusEntry[];
+  initialManpower: ManpowerTotals;
+  initialManpowerEffectiveFrom: string | null;
   currentUserId: string;
   isAdmin: boolean;
   canAdd: boolean;
@@ -97,6 +107,8 @@ type Props = {
 export function StaffStatusClientPage({
   initialDate,
   initialEntries,
+  initialManpower,
+  initialManpowerEffectiveFrom,
   currentUserId,
   isAdmin,
   canAdd,
@@ -107,15 +119,24 @@ export function StaffStatusClientPage({
   const { toast } = useToast();
   const [pending, startTransition] = useTransition();
   const [date, setDate] = useState(initialDate || todayIso());
+  const [reportFrom, setReportFrom] = useState(initialDate || todayIso());
+  const [reportTo, setReportTo] = useState(initialDate || todayIso());
   const [entries, setEntries] = useState<StaffStatusEntry[]>(initialEntries);
+  const [reportEntries, setReportEntries] = useState<StaffStatusEntry[]>(initialEntries);
+  const [manpowerTotals, setManpowerTotals] = useState<ManpowerTotals>(initialManpower);
+  const [manpowerEffectiveFrom, setManpowerEffectiveFrom] = useState(initialManpowerEffectiveFrom || initialDate);
   const [rows, setRows] = useState<DraftRow[]>(() => {
     if (initialEntries.length) return [...initialEntries.map(fromSaved), blankRow(initialDate || todayIso())];
     return [blankRow(initialDate || todayIso()), blankRow(initialDate || todayIso()), blankRow(initialDate || todayIso())];
   });
   const [loading, setLoading] = useState(false);
+  const [reportLoading, setReportLoading] = useState(false);
   const [warehouseFilter, setWarehouseFilter] = useState<string>("all");
+  const [absenceTypeFilter, setAbsenceTypeFilter] = useState<string>("all");
   const [historyEntry, setHistoryEntry] = useState<StaffStatusEntry | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
+  const [focusWarehouse, setFocusWarehouse] = useState<string | null>(null);
 
   const actor = useMemo(
     () => ({
@@ -127,14 +148,30 @@ export function StaffStatusClientPage({
     [currentUserId, isAdmin, canEdit, canDelete],
   );
 
-  const applyLoaded = useCallback((nextDate: string, list: StaffStatusEntry[]) => {
-    setEntries(list);
-        if (list.length) {
-          setRows([...list.map(fromSaved), blankRow(nextDate)]);
-        } else {
-          setRows([blankRow(nextDate), blankRow(nextDate), blankRow(nextDate)]);
-        }
-  }, []);
+  const dashboardDate = isAdmin ? reportTo : date;
+
+  const applyLoaded = useCallback(
+    (nextDate: string, list: StaffStatusEntry[]) => {
+      setEntries(list);
+      if (!isAdmin) setReportEntries(list);
+      if (list.length) setRows([...list.map(fromSaved), blankRow(nextDate)]);
+      else setRows([blankRow(nextDate), blankRow(nextDate), blankRow(nextDate)]);
+    },
+    [isAdmin],
+  );
+
+  const loadManpower = useCallback(
+    async (asOf: string) => {
+      const result = await getManpowerConfig(asOf);
+      if (!result.success) {
+        toast({ title: "Manpower", description: result.error, variant: "destructive" });
+        return;
+      }
+      setManpowerTotals(result.totals);
+      setManpowerEffectiveFrom(result.effectiveFrom || asOf);
+    },
+    [toast],
+  );
 
   const loadDate = useCallback(
     async (nextDate: string) => {
@@ -146,11 +183,31 @@ export function StaffStatusClientPage({
           return;
         }
         applyLoaded(nextDate, result.entries);
+        await loadManpower(nextDate);
       } finally {
         setLoading(false);
       }
     },
-    [applyLoaded, toast],
+    [applyLoaded, loadManpower, toast],
+  );
+
+  const loadReportRange = useCallback(
+    async (from: string, to: string) => {
+      if (!isAdmin) return;
+      setReportLoading(true);
+      try {
+        const result = await listStaffStatusEntriesRange(from, to);
+        if (!result.success) {
+          toast({ title: "Could not load report", description: result.error, variant: "destructive" });
+          return;
+        }
+        setReportEntries(result.entries);
+        await loadManpower(to);
+      } finally {
+        setReportLoading(false);
+      }
+    },
+    [isAdmin, loadManpower, toast],
   );
 
   useEffect(() => {
@@ -158,9 +215,21 @@ export function StaffStatusClientPage({
     void loadDate(date);
   }, [date, initialDate, loadDate]);
 
-  const report = useMemo(
-    () => buildDailyAbsenceReport(date, entries, warehouseFilter === "all" ? undefined : warehouseFilter),
-    [date, entries, warehouseFilter],
+  useEffect(() => {
+    if (!isAdmin) return;
+    if (reportFrom === initialDate && reportTo === initialDate) return;
+    void loadReportRange(reportFrom, reportTo);
+  }, [isAdmin, reportFrom, reportTo, initialDate, loadReportRange]);
+
+  const dashboard = useMemo(
+    () =>
+      buildManpowerDashboard(
+        dashboardDate,
+        isAdmin ? reportEntries : entries,
+        manpowerTotals,
+        warehouseFilter === "all" ? undefined : warehouseFilter,
+      ),
+    [dashboardDate, isAdmin, reportEntries, entries, manpowerTotals, warehouseFilter],
   );
 
   const updateRow = (key: string, patch: Partial<DraftRow>) => {
@@ -181,8 +250,12 @@ export function StaffStatusClientPage({
     [rows],
   );
 
+  const refreshAfterChange = async () => {
+    await loadDate(date);
+    if (isAdmin) await loadReportRange(reportFrom, reportTo);
+  };
+
   const onSave = () => {
-    // Only submit new rows or rows this user is allowed to edit — never send locked rows.
     const mutable = filledRows.filter((r) => (!r.id && canAdd) || (r.id && canEditStaffStatusEntry(actor, r.createdBy)));
     const payload = mutable.map(({ key: _k, createdBy: _c, createdByName: _cn, updatedBy: _u, updatedByName: _un, createdAt: _ca, updatedAt: _ua, history: _h, ...rest }) => ({
       ...rest,
@@ -210,7 +283,7 @@ export function StaffStatusClientPage({
         return;
       }
       toast({ title: "Saved", description: `${result.saved} row(s) saved.` });
-      await loadDate(date);
+      await refreshAfterChange();
     });
   };
 
@@ -230,8 +303,16 @@ export function StaffStatusClientPage({
         return;
       }
       toast({ title: "Deleted" });
-      await loadDate(date);
+      await refreshAfterChange();
     });
+  };
+
+  const exportFilters = {
+    dateFrom: isAdmin ? reportFrom : date,
+    dateTo: isAdmin ? reportTo : date,
+    location: warehouseFilter === "all" ? ("all" as const) : warehouseFilter,
+    absenceType: absenceTypeFilter === "all" ? ("all" as const) : absenceTypeFilter,
+    companyName: "WareOps",
   };
 
   const onDownload = async (format: "pdf" | "xlsx" | "csv") => {
@@ -241,9 +322,10 @@ export function StaffStatusClientPage({
     }
     setExporting(true);
     try {
-      if (format === "csv") downloadAbsenceReportCsv(report);
-      else if (format === "xlsx") await downloadAbsenceReportExcel(report);
-      else await downloadAbsenceReportPdf(report);
+      const sourceEntries = isAdmin ? reportEntries : entries;
+      if (format === "csv") downloadManpowerReportCsv(dashboard, sourceEntries, exportFilters);
+      else if (format === "xlsx") await downloadManpowerReportExcel(dashboard, sourceEntries, exportFilters);
+      else await downloadManpowerReportPdf(dashboard, sourceEntries, exportFilters);
     } catch (error) {
       toast({
         title: "Download failed",
@@ -255,31 +337,77 @@ export function StaffStatusClientPage({
     }
   };
 
+  const onCardClick = (warehouse: string) => {
+    if (warehouse === "Overall Manpower") {
+      setWarehouseFilter("all");
+      setFocusWarehouse(null);
+      return;
+    }
+    setWarehouseFilter(warehouse);
+    setFocusWarehouse(warehouse);
+  };
+
   return (
     <div className="flex flex-col gap-8">
-      {/* —— Daily report (summary only) —— */}
       <section className="flex flex-col gap-4">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <div className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">Report</div>
-            <h2 className="text-xl font-semibold">Daily location-wise absence</h2>
+            <div className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">Dashboard</div>
+            <h2 className="text-xl font-semibold">Daily staff absence & manpower</h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              {formatReportDate(date)} · Total absent: <span className="font-semibold text-foreground">{report.total}</span>
+              {formatReportPeriod(exportFilters.dateFrom, exportFilters.dateTo)}
+              {manpowerEffectiveFrom ? ` · Manpower effective ${formatReportDate(manpowerEffectiveFrom)}` : ""}
+              {(loading || reportLoading) && <span className="ml-2 text-xs">(updating…)</span>}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="text-sm font-medium" htmlFor="staff-status-date">
-              Date
-            </label>
-            <Input
-              id="staff-status-date"
-              type="date"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              className="h-9 w-[11rem]"
-              disabled={pending || loading}
-            />
-            <Select value={warehouseFilter} onValueChange={setWarehouseFilter}>
+          <div className="flex flex-wrap items-end gap-2">
+            {isAdmin ? (
+              <>
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-medium text-muted-foreground" htmlFor="staff-report-from">
+                    From
+                  </label>
+                  <Input
+                    id="staff-report-from"
+                    type="date"
+                    value={reportFrom}
+                    max={reportTo}
+                    onChange={(e) => setReportFrom(e.target.value)}
+                    className="h-9 w-[11rem]"
+                    disabled={pending || reportLoading}
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-medium text-muted-foreground" htmlFor="staff-report-to">
+                    To
+                  </label>
+                  <Input
+                    id="staff-report-to"
+                    type="date"
+                    value={reportTo}
+                    min={reportFrom}
+                    onChange={(e) => setReportTo(e.target.value)}
+                    className="h-9 w-[11rem]"
+                    disabled={pending || reportLoading}
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="flex flex-col gap-1">
+                <label className="text-xs font-medium text-muted-foreground" htmlFor="staff-status-date">
+                  Date
+                </label>
+                <Input
+                  id="staff-status-date"
+                  type="date"
+                  value={date}
+                  onChange={(e) => setDate(e.target.value)}
+                  className="h-9 w-[11rem]"
+                  disabled={pending || loading}
+                />
+              </div>
+            )}
+            <Select value={warehouseFilter} onValueChange={(v) => { setWarehouseFilter(v); setFocusWarehouse(v === "all" ? null : v); }}>
               <SelectTrigger className="h-9 w-[10rem]">
                 <SelectValue placeholder="All locations" />
               </SelectTrigger>
@@ -292,10 +420,29 @@ export function StaffStatusClientPage({
                 ))}
               </SelectContent>
             </Select>
+            <Select value={absenceTypeFilter} onValueChange={setAbsenceTypeFilter}>
+              <SelectTrigger className="h-9 w-[11rem]">
+                <SelectValue placeholder="All types" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All types</SelectItem>
+                {STAFF_STATUS_REASONS.map((reason) => (
+                  <SelectItem key={reason} value={reason}>
+                    {reason}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {isAdmin && (
+              <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" onClick={() => setConfigOpen(true)}>
+                <Settings className="h-4 w-4" />
+                Configure Manpower
+              </Button>
+            )}
             {canExport && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" disabled={exporting || loading}>
+                  <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" disabled={exporting || loading || reportLoading}>
                     <Download className="h-4 w-4" />
                     Download Report
                   </Button>
@@ -310,23 +457,23 @@ export function StaffStatusClientPage({
           </div>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {report.byLocation.map((loc) => (
-            <div key={loc.warehouse} className="rounded-lg border bg-card p-4 shadow-sm">
-              <div className="text-sm text-muted-foreground">{loc.warehouse}</div>
-              <div className="mt-1 text-3xl font-semibold tabular-nums">{loc.count}</div>
-              <div className="text-xs text-muted-foreground">absent</div>
-            </div>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {dashboard.locations.map((loc) => (
+            <AvailabilityCard
+              key={loc.warehouse}
+              data={loc}
+              highlighted={focusWarehouse === loc.warehouse}
+              onClick={() => onCardClick(loc.warehouse)}
+            />
           ))}
-          <div className="rounded-lg border border-sky-200 bg-sky-50 p-4 shadow-sm">
-            <div className="text-sm text-sky-800/80">All locations</div>
-            <div className="mt-1 text-3xl font-semibold tabular-nums text-sky-950">{report.total}</div>
-            <div className="text-xs text-sky-800/80">total absent</div>
-          </div>
+          <AvailabilityCard data={dashboard.overall} onClick={() => onCardClick("Overall Manpower")} />
         </div>
+        <p className="text-xs text-muted-foreground">
+          Availability uses all absence records for {formatReportDate(dashboardDate)} (unique employees). Absence type
+          filter applies to downloads only and does not change availability %.
+        </p>
       </section>
 
-      {/* —— Form —— */}
       <section className="flex flex-col gap-4">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
@@ -337,7 +484,22 @@ export function StaffStatusClientPage({
               change any row).
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-end gap-2">
+            {isAdmin && (
+              <div className="flex flex-col gap-1">
+                <label className="text-xs font-medium text-muted-foreground" htmlFor="staff-form-date">
+                  Form date
+                </label>
+                <Input
+                  id="staff-form-date"
+                  type="date"
+                  value={date}
+                  onChange={(e) => setDate(e.target.value)}
+                  className="h-9 w-[11rem]"
+                  disabled={pending || loading}
+                />
+              </div>
+            )}
             {(canAdd || canEdit) && (
               <Button type="button" onClick={onSave} disabled={pending || loading} className="gap-1.5">
                 <Save className="h-4 w-4" />
@@ -566,6 +728,16 @@ export function StaffStatusClientPage({
           )}
         </DialogContent>
       </Dialog>
+
+      {isAdmin && (
+        <ConfigureManpowerModal
+          open={configOpen}
+          onOpenChange={setConfigOpen}
+          initialTotals={manpowerTotals}
+          initialEffectiveFrom={manpowerEffectiveFrom || todayIso()}
+          onSaved={() => void refreshAfterChange()}
+        />
+      )}
     </div>
   );
 }

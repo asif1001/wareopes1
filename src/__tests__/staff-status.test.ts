@@ -93,4 +93,13 @@ describe("daily absence report", () => {
     expect(report.byLocation).toHaveLength(1);
     expect(report.byLocation[0].warehouse).toBe("CPD");
   });
+
+  it("supports an inclusive from–to date range for admin reports", () => {
+    const report = buildDailyAbsenceReport("2026-11-30", rows, undefined, "2026-12-01");
+    expect(report.date).toBe("2026-11-30");
+    expect(report.dateTo).toBe("2026-12-01");
+    expect(report.total).toBe(4);
+    expect(report.byLocation.find((l) => l.warehouse === "Manama")?.count).toBe(1);
+    expect(report.byLocation.find((l) => l.warehouse === "Tubli")?.count).toBe(2);
+  });
 });

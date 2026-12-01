@@ -1,8 +1,16 @@
 import type { StaffStatusDailyReport, StaffStatusEntry, StaffStatusLocationSummary } from "./types";
 import { STAFF_STATUS_WAREHOUSES } from "./types";
 
-export function buildDailyAbsenceReport(date: string, entries: StaffStatusEntry[], warehouseFilter?: string): StaffStatusDailyReport {
-  const filtered = entries.filter((e) => e.date === date && (!warehouseFilter || e.warehouse === warehouseFilter));
+export function buildDailyAbsenceReport(
+  dateFrom: string,
+  entries: StaffStatusEntry[],
+  warehouseFilter?: string,
+  dateTo?: string,
+): StaffStatusDailyReport {
+  const end = dateTo && dateTo >= dateFrom ? dateTo : dateFrom;
+  const filtered = entries.filter(
+    (e) => e.date >= dateFrom && e.date <= end && (!warehouseFilter || e.warehouse === warehouseFilter),
+  );
   const map = new Map<string, StaffStatusEntry[]>();
 
   for (const wh of STAFF_STATUS_WAREHOUSES) map.set(wh, []);
@@ -24,10 +32,11 @@ export function buildDailyAbsenceReport(date: string, entries: StaffStatusEntry[
   let byLocation: StaffStatusLocationSummary[] = [...map.entries()].map(([warehouse, list]) => ({
     warehouse,
     count: list.length,
-    entries: list.slice().sort((a, b) => a.empName.localeCompare(b.empName) || a.empNo.localeCompare(b.empNo)),
+    entries: list
+      .slice()
+      .sort((a, b) => a.date.localeCompare(b.date) || a.empName.localeCompare(b.empName) || a.empNo.localeCompare(b.empNo)),
   }));
 
-  // Always show known warehouses (even at 0); include other locations only when they have rows.
   byLocation = byLocation.filter(
     (g) => g.count > 0 || STAFF_STATUS_WAREHOUSES.includes(g.warehouse as (typeof STAFF_STATUS_WAREHOUSES)[number]),
   );
@@ -35,7 +44,8 @@ export function buildDailyAbsenceReport(date: string, entries: StaffStatusEntry[
   sortLocations(byLocation);
 
   return {
-    date,
+    date: dateFrom,
+    dateTo: end,
     total: filtered.length,
     byLocation,
   };
@@ -50,6 +60,18 @@ export function formatReportDate(isoDate: string): string {
     year: "numeric",
     timeZone: "UTC",
   });
+}
+
+export function formatReportPeriod(dateFrom: string, dateTo?: string): string {
+  const end = dateTo && dateTo !== dateFrom ? dateTo : null;
+  if (!end) return formatReportDate(dateFrom);
+  return `${formatReportDate(dateFrom)} – ${formatReportDate(end)}`;
+}
+
+function reportFileStem(report: StaffStatusDailyReport): string {
+  return report.dateTo && report.dateTo !== report.date
+    ? `staff-absence-${report.date}_to_${report.dateTo}`
+    : `staff-absence-${report.date}`;
 }
 
 function downloadBlob(blob: Blob, fileName: string) {
@@ -70,7 +92,7 @@ function csvEscape(value: string | number): string {
 export function downloadAbsenceReportCsv(report: StaffStatusDailyReport): void {
   const lines: string[] = [];
   lines.push(`Staff Absence Report`);
-  lines.push(`Date,${csvEscape(formatReportDate(report.date))}`);
+  lines.push(`Period,${csvEscape(formatReportPeriod(report.date, report.dateTo))}`);
   lines.push(`Total absent,${report.total}`);
   lines.push("");
   lines.push("Location summary");
@@ -100,7 +122,7 @@ export function downloadAbsenceReportCsv(report: StaffStatusDailyReport): void {
       );
     }
   }
-  downloadBlob(new Blob([lines.join("\r\n")], { type: "text/csv;charset=utf-8" }), `staff-absence-${report.date}.csv`);
+  downloadBlob(new Blob([lines.join("\r\n")], { type: "text/csv;charset=utf-8" }), `${reportFileStem(report)}.csv`);
 }
 
 export async function downloadAbsenceReportExcel(report: StaffStatusDailyReport): Promise<void> {
@@ -109,14 +131,14 @@ export async function downloadAbsenceReportExcel(report: StaffStatusDailyReport)
 
   const summaryRows: (string | number)[][] = [
     ["Staff Absence Report"],
-    ["Date", formatReportDate(report.date)],
+    ["Period", formatReportPeriod(report.date, report.dateTo)],
     ["Total absent (all locations)", report.total],
     [],
     ["Warehouse / Location", "Absent count"],
     ...report.byLocation.map((loc) => [loc.warehouse, loc.count]),
   ];
   const summarySheet = XLSX.utils.aoa_to_sheet(summaryRows);
-  summarySheet["!cols"] = [{ wch: 28 }, { wch: 16 }];
+  summarySheet["!cols"] = [{ wch: 28 }, { wch: 28 }];
   XLSX.utils.book_append_sheet(wb, summarySheet, "Summary");
 
   const detailRows: (string | number)[][] = [
@@ -152,7 +174,7 @@ export async function downloadAbsenceReportExcel(report: StaffStatusDailyReport)
   ];
   XLSX.utils.book_append_sheet(wb, detailSheet, "Details");
 
-  XLSX.writeFile(wb, `staff-absence-${report.date}.xlsx`);
+  XLSX.writeFile(wb, `${reportFileStem(report)}.xlsx`);
 }
 
 export async function downloadAbsenceReportPdf(report: StaffStatusDailyReport): Promise<void> {
@@ -169,7 +191,7 @@ export async function downloadAbsenceReportPdf(report: StaffStatusDailyReport): 
   y += 22;
   doc.setFont("helvetica", "normal");
   doc.setFontSize(11);
-  doc.text(`Date: ${formatReportDate(report.date)}`, marginX, y);
+  doc.text(`Period: ${formatReportPeriod(report.date, report.dateTo)}`, marginX, y);
   y += 16;
   doc.text(`Total absent across all locations: ${report.total}`, marginX, y);
   y += 20;
@@ -201,23 +223,24 @@ export async function downloadAbsenceReportPdf(report: StaffStatusDailyReport): 
   const detailBody: string[][] = [];
   for (const loc of report.byLocation) {
     for (const e of loc.entries) {
-      detailBody.push([e.warehouse, e.empNo, e.empName, e.reason, e.remark || "—", e.createdByName || "—"]);
+      detailBody.push([e.date, e.warehouse, e.empNo, e.empName, e.reason, e.remark || "—", e.createdByName || "—"]);
     }
   }
 
   autoTable(doc, {
     startY: y,
-    head: [["W/H", "Emp No / CPR", "Emp Name", "Reason", "Remark", "Created by"]],
-    body: detailBody.length ? detailBody : [["—", "—", "No records for this date", "—", "—", "—"]],
+    head: [["Date", "W/H", "Emp No / CPR", "Emp Name", "Reason", "Remark", "Created by"]],
+    body: detailBody.length ? detailBody : [["—", "—", "—", "No records for this period", "—", "—", "—"]],
     styles: { fontSize: 9, cellPadding: 5, overflow: "linebreak" },
     headStyles: { fillColor: [30, 64, 175], textColor: 255 },
     columnStyles: {
       0: { cellWidth: 70 },
-      1: { cellWidth: 90 },
-      2: { cellWidth: 120 },
-      3: { cellWidth: 90 },
-      4: { cellWidth: 160 },
-      5: { cellWidth: 100 },
+      1: { cellWidth: 60 },
+      2: { cellWidth: 80 },
+      3: { cellWidth: 100 },
+      4: { cellWidth: 80 },
+      5: { cellWidth: 130 },
+      6: { cellWidth: 90 },
     },
     margin: { left: marginX, right: marginX },
   });
@@ -230,5 +253,5 @@ export async function downloadAbsenceReportPdf(report: StaffStatusDailyReport): 
     doc.text(`Generated ${new Date().toLocaleString()} · Page ${i} of ${pageCount}`, marginX, doc.internal.pageSize.getHeight() - 16);
   }
 
-  doc.save(`staff-absence-${report.date}.pdf`);
+  doc.save(`${reportFileStem(report)}.pdf`);
 }

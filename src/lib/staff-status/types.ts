@@ -9,8 +9,12 @@ export type StaffStatusWarehouse = (typeof STAFF_STATUS_WAREHOUSES)[number];
 export const STAFF_STATUS_REASONS = [
   "Absent",
   "Vacation",
-  "Not available",
+  "Annual Leave",
   "Sick leave",
+  "Medical Leave",
+  "Emergency Leave",
+  "Not available",
+  "No information",
   "Other",
 ] as const;
 export type StaffStatusReason = (typeof STAFF_STATUS_REASONS)[number];
@@ -70,7 +74,10 @@ export type StaffStatusLocationSummary = {
 };
 
 export type StaffStatusDailyReport = {
+  /** Start date (YYYY-MM-DD). */
   date: string;
+  /** End date for a range report; same as `date` for a single day. */
+  dateTo: string;
   total: number;
   byLocation: StaffStatusLocationSummary[];
 };

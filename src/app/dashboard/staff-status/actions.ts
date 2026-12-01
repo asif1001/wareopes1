@@ -7,8 +7,17 @@ import { can } from "@/lib/permissions/resolve";
 import { appendHistory, createdHistory, diffStaffStatusFields, updatedHistory } from "@/lib/staff-status/audit";
 import { canDeleteStaffStatusEntry, canEditStaffStatusEntry } from "@/lib/staff-status/ownership";
 import {
+  STAFF_MANPOWER_CURRENT,
+  STAFF_MANPOWER_HISTORY,
+  emptyManpowerTotals,
+  resolveManpowerForDate,
+  type ManpowerSnapshot,
+  type ManpowerTotals,
+} from "@/lib/staff-status/manpower";
+import {
   STAFF_STATUS_COLLECTION,
   STAFF_STATUS_TRACKED_FIELDS,
+  STAFF_STATUS_WAREHOUSES,
   type StaffStatusEntry,
   type StaffStatusHistoryEntry,
   type StaffStatusInput,
@@ -85,10 +94,14 @@ function serialize(id: string, data: Record<string, unknown>): StaffStatusEntry 
   };
 }
 
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+/** Cap admin range queries so a mistaken wide range cannot pull the whole collection. */
+const MAX_REPORT_RANGE_DAYS = 366;
+
 export async function listStaffStatusEntries(date: string): Promise<{ success: true; entries: StaffStatusEntry[] } | { success: false; error: string }> {
   const denied = await actionDenied("staff_status", "view");
   if (denied) return { success: false, error: denied };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { success: false, error: "Invalid date" };
+  if (!ISO_DATE.test(date)) return { success: false, error: "Invalid date" };
 
   try {
     const { getAdminDb } = await import("@/lib/firebase/admin");
@@ -100,6 +113,37 @@ export async function listStaffStatusEntries(date: string): Promise<{ success: t
     return { success: true, entries };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : "Failed to load entries" };
+  }
+}
+
+/** Admin-only: load absence rows from `from` through `to` (inclusive) for range reports. */
+export async function listStaffStatusEntriesRange(
+  from: string,
+  to: string,
+): Promise<{ success: true; entries: StaffStatusEntry[] } | { success: false; error: string }> {
+  const access = await getAccess();
+  if (!access) return { success: false, error: "Not signed in" };
+  if (!access.isAdmin) return { success: false, error: "Only admins can run a from–to report." };
+  const denied = await actionDenied("staff_status", "view");
+  if (denied) return { success: false, error: denied };
+  if (!ISO_DATE.test(from) || !ISO_DATE.test(to)) return { success: false, error: "Invalid date range" };
+  if (to < from) return { success: false, error: "End date must be on or after the start date" };
+
+  const fromMs = Date.parse(`${from}T00:00:00Z`);
+  const toMs = Date.parse(`${to}T00:00:00Z`);
+  const days = Math.floor((toMs - fromMs) / 86_400_000) + 1;
+  if (days > MAX_REPORT_RANGE_DAYS) return { success: false, error: `Date range cannot exceed ${MAX_REPORT_RANGE_DAYS} days` };
+
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const snap = await adb.collection(STAFF_STATUS_COLLECTION).where("date", ">=", from).where("date", "<=", to).get();
+    const entries = snap.docs
+      .map((d) => serialize(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => a.date.localeCompare(b.date) || a.warehouse.localeCompare(b.warehouse) || a.empName.localeCompare(b.empName));
+    return { success: true, entries };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to load range" };
   }
 }
 
@@ -229,5 +273,139 @@ export async function deleteStaffStatusEntry(id: string): Promise<{ success: tru
     return { success: true };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : "Failed to delete" };
+  }
+}
+
+// —— Manpower configuration (admin write; anyone with view can read effective totals) ——
+
+function parseTotals(raw: unknown): ManpowerTotals {
+  const base = emptyManpowerTotals();
+  if (!raw || typeof raw !== "object") return base;
+  const obj = raw as Record<string, unknown>;
+  for (const wh of STAFF_STATUS_WAREHOUSES) {
+    const n = Number(obj[wh]);
+    base[wh] = Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  }
+  return base;
+}
+
+function serializeSnapshot(id: string, data: Record<string, unknown>): ManpowerSnapshot {
+  return {
+    id,
+    effectiveFrom: String(data.effectiveFrom ?? ""),
+    totals: parseTotals(data.totals),
+    createdAt: toIso(data.createdAt),
+    createdBy: String(data.createdBy ?? ""),
+    createdByName: String(data.createdByName ?? ""),
+    changes: Array.isArray(data.changes)
+      ? data.changes
+          .filter((c): c is Record<string, unknown> => !!c && typeof c === "object")
+          .map((c) => ({
+            warehouse: String(c.warehouse ?? ""),
+            from: c.from == null || c.from === "" ? null : Number(c.from),
+            to: Number(c.to ?? 0),
+          }))
+      : undefined,
+  };
+}
+
+export async function getManpowerConfig(asOfDate?: string): Promise<
+  | { success: true; totals: ManpowerTotals; effectiveFrom: string | null; history: ManpowerSnapshot[] }
+  | { success: false; error: string }
+> {
+  const denied = await actionDenied("staff_status", "view");
+  if (denied) return { success: false, error: denied };
+
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const currentSnap = await adb.collection(STAFF_MANPOWER_CURRENT).doc("current").get();
+    let historySnap;
+    try {
+      historySnap = await adb.collection(STAFF_MANPOWER_HISTORY).orderBy("effectiveFrom", "desc").limit(100).get();
+    } catch {
+      historySnap = await adb.collection(STAFF_MANPOWER_HISTORY).limit(100).get();
+    }
+    const history = historySnap.docs.map((d) => serializeSnapshot(d.id, d.data() as Record<string, unknown>));
+    const asOf = asOfDate && ISO_DATE.test(asOfDate) ? asOfDate : null;
+    if (asOf) {
+      const resolved = resolveManpowerForDate(history, asOf);
+      if (resolved) {
+        return { success: true, totals: resolved.totals, effectiveFrom: resolved.effectiveFrom, history };
+      }
+    }
+    if (currentSnap.exists) {
+      const data = currentSnap.data() as Record<string, unknown>;
+      return {
+        success: true,
+        totals: parseTotals(data.totals),
+        effectiveFrom: String(data.effectiveFrom ?? "") || null,
+        history,
+      };
+    }
+    return { success: true, totals: emptyManpowerTotals(), effectiveFrom: null, history };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to load manpower" };
+  }
+}
+
+const manpowerSaveSchema = z.object({
+  effectiveFrom: z.string().regex(ISO_DATE, "Effective date is required"),
+  totals: z.record(z.string(), z.number().int().min(0).max(100000)),
+});
+
+/** Admin-only: save location manpower totals with an effective date and history entry. */
+export async function saveManpowerConfig(input: {
+  effectiveFrom: string;
+  totals: ManpowerTotals;
+}): Promise<{ success: true } | { success: false; error: string }> {
+  const access = await getAccess();
+  if (!access) return { success: false, error: "Not signed in" };
+  if (!access.isAdmin) return { success: false, error: "Only administrators can configure manpower." };
+
+  const parsed = manpowerSaveSchema.safeParse(input);
+  if (!parsed.success) return { success: false, error: parsed.error.issues[0]?.message ?? "Invalid manpower" };
+
+  const totals = emptyManpowerTotals();
+  for (const wh of STAFF_STATUS_WAREHOUSES) {
+    totals[wh] = Math.max(0, Math.floor(Number(parsed.data.totals[wh] ?? 0)));
+  }
+
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const currentRef = adb.collection(STAFF_MANPOWER_CURRENT).doc("current");
+    const prevSnap = await currentRef.get();
+    const previous = prevSnap.exists ? parseTotals((prevSnap.data() as Record<string, unknown>).totals) : emptyManpowerTotals();
+    const changes = STAFF_STATUS_WAREHOUSES.filter((wh) => previous[wh] !== totals[wh]).map((wh) => ({
+      warehouse: wh,
+      from: previous[wh] ?? null,
+      to: totals[wh],
+    }));
+
+    const now = new Date();
+    const historyRef = adb.collection(STAFF_MANPOWER_HISTORY).doc();
+    const batch = adb.batch();
+    batch.set(currentRef, {
+      totals,
+      effectiveFrom: parsed.data.effectiveFrom,
+      updatedAt: now,
+      updatedBy: access.userId,
+      updatedByName: access.name,
+    });
+    batch.set(historyRef, {
+      effectiveFrom: parsed.data.effectiveFrom,
+      totals,
+      createdAt: now,
+      createdBy: access.userId,
+      createdByName: access.name,
+      changes,
+      action: prevSnap.exists ? "UPDATED" : "CREATED",
+    });
+    await batch.commit();
+    revalidatePath("/dashboard/staff-status");
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to save manpower" };
   }
 }
