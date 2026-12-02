@@ -1,9 +1,12 @@
-import { AVAILABLE_COLOR, UNAVAILABLE_COLOR } from "./manpower";
+import { AVAILABLE_COLOR, PLANNED_COLOR, UNPLANNED_COLOR } from "./manpower";
 
-/** Draw a doughnut chart to a canvas and return a PNG data URL (for PDF / Excel embeds). */
+/** Draw a 3-segment doughnut chart to a canvas and return a PNG data URL. */
 export function renderDoughnutDataUrl(options: {
   available: number;
-  unavailable: number;
+  unplannedAbsence: number;
+  plannedLeave: number;
+  /** @deprecated prefer unplannedAbsence */
+  unavailable?: number;
   pctLabel: string;
   size?: number;
 }): string {
@@ -15,8 +18,9 @@ export function renderDoughnutDataUrl(options: {
   if (!ctx) return "";
 
   const avail = Math.max(0, options.available);
-  const unavail = Math.max(0, options.unavailable);
-  const total = avail + unavail;
+  const unplanned = Math.max(0, options.unplannedAbsence ?? options.unavailable ?? 0);
+  const planned = Math.max(0, options.plannedLeave ?? 0);
+  const total = avail + unplanned + planned;
   const cx = size / 2;
   const cy = size / 2;
   const outer = size * 0.38;
@@ -34,7 +38,8 @@ export function renderDoughnutDataUrl(options: {
     let angle = -Math.PI / 2;
     const slices = [
       { value: avail, color: AVAILABLE_COLOR },
-      { value: unavail, color: UNAVAILABLE_COLOR },
+      { value: unplanned, color: UNPLANNED_COLOR },
+      { value: planned, color: PLANNED_COLOR },
     ];
     for (const slice of slices) {
       if (slice.value <= 0) continue;

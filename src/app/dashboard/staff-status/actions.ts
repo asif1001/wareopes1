@@ -13,7 +13,15 @@ import {
   resolveManpowerForDate,
   type ManpowerSnapshot,
   type ManpowerTotals,
+  type ShortageThresholds,
 } from "@/lib/staff-status/manpower";
+import {
+  STAFF_PLANNED_LEAVE_COLLECTION,
+  calendarDaysInclusive,
+  findOverlappingLeave,
+  type PlannedLeaveInput,
+  type PlannedLeaveRecord,
+} from "@/lib/staff-status/planned-leave";
 import {
   STAFF_STATUS_COLLECTION,
   STAFF_STATUS_TRACKED_FIELDS,
@@ -167,12 +175,49 @@ export async function saveStaffStatusEntries(
     canDeleteModule: can(access, "staff_status", "delete"),
   };
 
+  const payloadDup = new Map<string, string>();
+  for (const row of parsed.data) {
+    const key = `${row.date}|${row.empNo.trim().toLowerCase()}`;
+    if (payloadDup.has(key)) {
+      return {
+        success: false,
+        error: `Duplicate Emp No / CPR "${row.empNo.trim()}" for ${row.date}. Only one entry is allowed per employee per day.`,
+      };
+    }
+    payloadDup.set(key, row.id || "");
+  }
+
   try {
     const { getAdminDb } = await import("@/lib/firebase/admin");
     const adb = await getAdminDb();
     const now = new Date();
     const nowIso = now.toISOString();
     let saved = 0;
+
+    const dates = [...new Set(parsed.data.map((r) => r.date))];
+    const existingByDate = new Map<string, Array<{ id: string; empNo: string }>>();
+    for (const day of dates) {
+      const snap = await adb.collection(STAFF_STATUS_COLLECTION).where("date", "==", day).limit(500).get();
+      existingByDate.set(
+        day,
+        snap.docs.map((d) => ({
+          id: d.id,
+          empNo: String((d.data() as Record<string, unknown>).empNo ?? "")
+            .trim()
+            .toLowerCase(),
+        })),
+      );
+    }
+    for (const row of parsed.data) {
+      const empKey = row.empNo.trim().toLowerCase();
+      const others = (existingByDate.get(row.date) ?? []).filter((e) => e.empNo === empKey && e.id !== (row.id || ""));
+      if (others.length) {
+        return {
+          success: false,
+          error: `Emp No / CPR "${row.empNo.trim()}" already has a record for ${row.date}.`,
+        };
+      }
+    }
 
     for (const row of parsed.data) {
       if (row.id) {
@@ -306,11 +351,32 @@ function serializeSnapshot(id: string, data: Record<string, unknown>): ManpowerS
             to: Number(c.to ?? 0),
           }))
       : undefined,
+    thresholds: parseThresholds(data.thresholds),
   };
 }
 
+function parseThresholds(raw: unknown): Record<string, ShortageThresholds> {
+  if (!raw || typeof raw !== "object") return {};
+  const out: Record<string, ShortageThresholds> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== "object") continue;
+    const v = value as Record<string, unknown>;
+    const normalMin = Number(v.normalMin);
+    const warningMin = Number(v.warningMin);
+    if (!Number.isFinite(normalMin) || !Number.isFinite(warningMin)) continue;
+    out[key] = { normalMin, warningMin };
+  }
+  return out;
+}
+
 export async function getManpowerConfig(asOfDate?: string): Promise<
-  | { success: true; totals: ManpowerTotals; effectiveFrom: string | null; history: ManpowerSnapshot[] }
+  | {
+      success: true;
+      totals: ManpowerTotals;
+      effectiveFrom: string | null;
+      history: ManpowerSnapshot[];
+      thresholds: Record<string, ShortageThresholds>;
+    }
   | { success: false; error: string }
 > {
   const denied = await actionDenied("staff_status", "view");
@@ -331,7 +397,13 @@ export async function getManpowerConfig(asOfDate?: string): Promise<
     if (asOf) {
       const resolved = resolveManpowerForDate(history, asOf);
       if (resolved) {
-        return { success: true, totals: resolved.totals, effectiveFrom: resolved.effectiveFrom, history };
+        return {
+          success: true,
+          totals: resolved.totals,
+          effectiveFrom: resolved.effectiveFrom,
+          history,
+          thresholds: resolved.thresholds ?? (currentSnap.exists ? parseThresholds((currentSnap.data() as Record<string, unknown>).thresholds) : {}),
+        };
       }
     }
     if (currentSnap.exists) {
@@ -341,9 +413,10 @@ export async function getManpowerConfig(asOfDate?: string): Promise<
         totals: parseTotals(data.totals),
         effectiveFrom: String(data.effectiveFrom ?? "") || null,
         history,
+        thresholds: parseThresholds(data.thresholds),
       };
     }
-    return { success: true, totals: emptyManpowerTotals(), effectiveFrom: null, history };
+    return { success: true, totals: emptyManpowerTotals(), effectiveFrom: null, history, thresholds: {} };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : "Failed to load manpower" };
   }
@@ -352,12 +425,22 @@ export async function getManpowerConfig(asOfDate?: string): Promise<
 const manpowerSaveSchema = z.object({
   effectiveFrom: z.string().regex(ISO_DATE, "Effective date is required"),
   totals: z.record(z.string(), z.number().int().min(0).max(100000)),
+  thresholds: z
+    .record(
+      z.string(),
+      z.object({
+        normalMin: z.number().min(0).max(100),
+        warningMin: z.number().min(0).max(100),
+      }),
+    )
+    .optional(),
 });
 
 /** Admin-only: save location manpower totals with an effective date and history entry. */
 export async function saveManpowerConfig(input: {
   effectiveFrom: string;
   totals: ManpowerTotals;
+  thresholds?: Record<string, { normalMin: number; warningMin: number }>;
 }): Promise<{ success: true } | { success: false; error: string }> {
   const access = await getAccess();
   if (!access) return { success: false, error: "Not signed in" };
@@ -388,6 +471,7 @@ export async function saveManpowerConfig(input: {
     const batch = adb.batch();
     batch.set(currentRef, {
       totals,
+      thresholds: parsed.data.thresholds ?? {},
       effectiveFrom: parsed.data.effectiveFrom,
       updatedAt: now,
       updatedBy: access.userId,
@@ -396,6 +480,7 @@ export async function saveManpowerConfig(input: {
     batch.set(historyRef, {
       effectiveFrom: parsed.data.effectiveFrom,
       totals,
+      thresholds: parsed.data.thresholds ?? {},
       createdAt: now,
       createdBy: access.userId,
       createdByName: access.name,
@@ -407,5 +492,353 @@ export async function saveManpowerConfig(input: {
     return { success: true };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : "Failed to save manpower" };
+  }
+}
+
+// —— Planned annual leave ——
+
+function serializePlannedLeave(id: string, data: Record<string, unknown>): PlannedLeaveRecord {
+  return {
+    id,
+    empNo: String(data.empNo ?? ""),
+    empName: String(data.empName ?? ""),
+    source: String(data.source ?? ""),
+    warehouse: String(data.warehouse ?? ""),
+    leaveType: String(data.leaveType ?? "Annual Leave"),
+    startDate: String(data.startDate ?? ""),
+    endDate: String(data.endDate ?? ""),
+    actualReturnDate: data.actualReturnDate ? String(data.actualReturnDate) : null,
+    remarks: String(data.remarks ?? ""),
+    isCancelled: !!data.isCancelled,
+    cancellationReason: String(data.cancellationReason ?? ""),
+    cancelledBy: String(data.cancelledBy ?? ""),
+    cancelledByName: String(data.cancelledByName ?? ""),
+    cancelledAt: toIso(data.cancelledAt),
+    archivedAt: toIso(data.archivedAt),
+    archivedBy: String(data.archivedBy ?? ""),
+    archivedByName: String(data.archivedByName ?? ""),
+    createdBy: String(data.createdBy ?? ""),
+    createdByName: String(data.createdByName ?? ""),
+    createdAt: toIso(data.createdAt),
+    updatedBy: String(data.updatedBy ?? data.createdBy ?? ""),
+    updatedByName: String(data.updatedByName ?? data.createdByName ?? ""),
+    updatedAt: toIso(data.updatedAt),
+    history: Array.isArray(data.history)
+      ? data.history
+          .filter((h): h is Record<string, unknown> => !!h && typeof h === "object")
+          .map((h) => ({
+            at: String(h.at ?? ""),
+            by: String(h.by ?? ""),
+            byName: String(h.byName ?? ""),
+            action: String(h.action ?? ""),
+            note: h.note ? String(h.note) : undefined,
+          }))
+      : [],
+  };
+}
+
+export async function listPlannedLeave(): Promise<{ success: true; records: PlannedLeaveRecord[] } | { success: false; error: string }> {
+  const denied = await actionDenied("staff_status", "view");
+  if (denied) return { success: false, error: denied };
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const snap = await adb.collection(STAFF_PLANNED_LEAVE_COLLECTION).limit(500).get();
+    const records = snap.docs
+      .map((d) => serializePlannedLeave(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => a.startDate.localeCompare(b.startDate) || a.empName.localeCompare(b.empName));
+    return { success: true, records };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to load planned leave" };
+  }
+}
+
+const plannedLeaveSchema = z.object({
+  id: z.string().optional(),
+  empNo: z.string().trim().min(1).max(80),
+  empName: z.string().trim().min(1).max(160),
+  source: z.string().trim().max(120).optional(),
+  warehouse: z.string().trim().min(1).max(80),
+  leaveType: z.string().trim().min(1).max(80).optional(),
+  startDate: z.string().regex(ISO_DATE),
+  endDate: z.string().regex(ISO_DATE),
+  actualReturnDate: z.string().regex(ISO_DATE).nullable().optional(),
+  remarks: z.string().trim().max(500).optional(),
+});
+
+export async function savePlannedLeave(
+  input: PlannedLeaveInput,
+): Promise<{ success: true; id: string } | { success: false; error: string }> {
+  const access = await getAccess();
+  if (!access) return { success: false, error: "Not signed in" };
+  const canAdd = can(access, "staff_status", "add");
+  const canEditModule = can(access, "staff_status", "edit");
+  if (!canAdd && !canEditModule) return { success: false, error: "You do not have permission for this action" };
+
+  const parsed = plannedLeaveSchema.safeParse(input);
+  if (!parsed.success) return { success: false, error: parsed.error.issues[0]?.message ?? "Invalid leave" };
+  if (parsed.data.endDate < parsed.data.startDate) return { success: false, error: "End date cannot be before start date" };
+  if (parsed.data.actualReturnDate && parsed.data.actualReturnDate < parsed.data.startDate) {
+    return { success: false, error: "Return date cannot be before start date" };
+  }
+
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const existingSnap = await adb.collection(STAFF_PLANNED_LEAVE_COLLECTION).limit(500).get();
+    const existing = existingSnap.docs.map((d) => serializePlannedLeave(d.id, d.data() as Record<string, unknown>));
+    const overlap = findOverlappingLeave(
+      existing,
+      parsed.data.empNo,
+      parsed.data.startDate,
+      parsed.data.endDate,
+      parsed.data.id,
+    );
+    if (overlap) {
+      return {
+        success: false,
+        error: `Overlaps existing leave for ${overlap.empName} (${overlap.startDate} – ${overlap.endDate}).`,
+      };
+    }
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const actor = {
+      userId: access.userId,
+      isAdmin: access.isAdmin,
+      canEditModule,
+      canDeleteModule: can(access, "staff_status", "delete"),
+    };
+
+    if (parsed.data.id) {
+      const ref = adb.collection(STAFF_PLANNED_LEAVE_COLLECTION).doc(parsed.data.id);
+      const snap = await ref.get();
+      if (!snap.exists) return { success: false, error: "Leave record not found" };
+      const prev = serializePlannedLeave(snap.id, snap.data() as Record<string, unknown>);
+      if (!canEditStaffStatusEntry(actor, prev.createdBy)) {
+        return { success: false, error: "You can only edit leave records you created (admins may edit any)." };
+      }
+      const history = [
+        ...(prev.history ?? []),
+        {
+          at: nowIso,
+          by: access.userId,
+          byName: access.name,
+          action: "UPDATED",
+          note: `Period ${parsed.data.startDate}–${parsed.data.endDate} (${calendarDaysInclusive(parsed.data.startDate, parsed.data.endDate)} days)`,
+        },
+      ].slice(-40);
+      await ref.update({
+        empNo: parsed.data.empNo,
+        empName: parsed.data.empName,
+        source: parsed.data.source ?? prev.source ?? "",
+        warehouse: parsed.data.warehouse,
+        leaveType: parsed.data.leaveType ?? prev.leaveType ?? "Annual Leave",
+        startDate: parsed.data.startDate,
+        endDate: parsed.data.endDate,
+        actualReturnDate: parsed.data.actualReturnDate ?? null,
+        remarks: parsed.data.remarks ?? "",
+        updatedAt: now,
+        updatedBy: access.userId,
+        updatedByName: access.name,
+        history,
+      });
+      revalidatePath("/dashboard/staff-status");
+      return { success: true, id: parsed.data.id };
+    }
+
+    if (!canAdd) return { success: false, error: "You do not have permission to add" };
+    const ref = adb.collection(STAFF_PLANNED_LEAVE_COLLECTION).doc();
+    await ref.set({
+      empNo: parsed.data.empNo,
+      empName: parsed.data.empName,
+      source: parsed.data.source ?? "",
+      warehouse: parsed.data.warehouse,
+      leaveType: parsed.data.leaveType ?? "Annual Leave",
+      startDate: parsed.data.startDate,
+      endDate: parsed.data.endDate,
+      actualReturnDate: parsed.data.actualReturnDate ?? null,
+      remarks: parsed.data.remarks ?? "",
+      isCancelled: false,
+      cancellationReason: "",
+      cancelledBy: "",
+      cancelledByName: "",
+      cancelledAt: null,
+      archivedAt: null,
+      archivedBy: "",
+      archivedByName: "",
+      createdAt: now,
+      createdBy: access.userId,
+      createdByName: access.name,
+      updatedAt: now,
+      updatedBy: access.userId,
+      updatedByName: access.name,
+      history: [{ at: nowIso, by: access.userId, byName: access.name, action: "CREATED" }],
+    });
+    revalidatePath("/dashboard/staff-status");
+    return { success: true, id: ref.id };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to save leave" };
+  }
+}
+
+export async function cancelPlannedLeave(
+  id: string,
+  reason = "",
+): Promise<{ success: true } | { success: false; error: string }> {
+  const access = await getAccess();
+  if (!access) return { success: false, error: "Not signed in" };
+  const canDeleteModule = can(access, "staff_status", "delete");
+  if (!canDeleteModule) return { success: false, error: "You do not have permission to cancel leave" };
+
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const ref = adb.collection(STAFF_PLANNED_LEAVE_COLLECTION).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return { success: false, error: "Leave record not found" };
+    const prev = serializePlannedLeave(snap.id, snap.data() as Record<string, unknown>);
+    const actor = {
+      userId: access.userId,
+      isAdmin: access.isAdmin,
+      canEditModule: can(access, "staff_status", "edit"),
+      canDeleteModule,
+    };
+    if (!canDeleteStaffStatusEntry(actor, prev.createdBy)) {
+      return { success: false, error: "You can only cancel leave records you created (admins may cancel any)." };
+    }
+    const now = new Date();
+    await ref.update({
+      isCancelled: true,
+      cancellationReason: reason,
+      cancelledBy: access.userId,
+      cancelledByName: access.name,
+      cancelledAt: now,
+      updatedAt: now,
+      updatedBy: access.userId,
+      updatedByName: access.name,
+      history: [
+        ...(prev.history ?? []),
+        {
+          at: now.toISOString(),
+          by: access.userId,
+          byName: access.name,
+          action: "CANCELLED",
+          note: reason || undefined,
+        },
+      ].slice(-40),
+    });
+    revalidatePath("/dashboard/staff-status");
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to cancel leave" };
+  }
+}
+
+export async function archivePlannedLeave(
+  id: string,
+): Promise<{ success: true } | { success: false; error: string }> {
+  const access = await getAccess();
+  if (!access) return { success: false, error: "Not signed in" };
+  const canEditModule = can(access, "staff_status", "edit");
+  if (!canEditModule) return { success: false, error: "You do not have permission to archive leave" };
+
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const ref = adb.collection(STAFF_PLANNED_LEAVE_COLLECTION).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return { success: false, error: "Leave record not found" };
+    const prev = serializePlannedLeave(snap.id, snap.data() as Record<string, unknown>);
+    const actor = {
+      userId: access.userId,
+      isAdmin: access.isAdmin,
+      canEditModule,
+      canDeleteModule: can(access, "staff_status", "delete"),
+    };
+    if (!canEditStaffStatusEntry(actor, prev.createdBy)) {
+      return { success: false, error: "You can only archive leave records you created (admins may archive any)." };
+    }
+    if (prev.isCancelled) return { success: false, error: "Cancelled leave cannot be archived." };
+    const now = new Date();
+    await ref.update({
+      archivedAt: now,
+      archivedBy: access.userId,
+      archivedByName: access.name,
+      updatedAt: now,
+      updatedBy: access.userId,
+      updatedByName: access.name,
+      history: [
+        ...(prev.history ?? []),
+        { at: now.toISOString(), by: access.userId, byName: access.name, action: "ARCHIVED" },
+      ].slice(-40),
+    });
+    revalidatePath("/dashboard/staff-status");
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to archive leave" };
+  }
+}
+
+export async function restorePlannedLeave(
+  id: string,
+): Promise<{ success: true } | { success: false; error: string }> {
+  const access = await getAccess();
+  if (!access) return { success: false, error: "Not signed in" };
+  if (!access.isAdmin) return { success: false, error: "Only administrators can restore archived leave." };
+
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const ref = adb.collection(STAFF_PLANNED_LEAVE_COLLECTION).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return { success: false, error: "Leave record not found" };
+    const prev = serializePlannedLeave(snap.id, snap.data() as Record<string, unknown>);
+    const now = new Date();
+    await ref.update({
+      archivedAt: null,
+      archivedBy: "",
+      archivedByName: "",
+      updatedAt: now,
+      updatedBy: access.userId,
+      updatedByName: access.name,
+      history: [
+        ...(prev.history ?? []),
+        { at: now.toISOString(), by: access.userId, byName: access.name, action: "RESTORED" },
+      ].slice(-40),
+    });
+    revalidatePath("/dashboard/staff-status");
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to restore leave" };
+  }
+}
+
+export type StaffDirectoryPerson = { id: string; employeeNo: string; fullName: string; branch: string };
+
+export async function listStaffDirectory(): Promise<
+  { success: true; people: StaffDirectoryPerson[] } | { success: false; error: string }
+> {
+  const denied = await actionDenied("staff_status", "view");
+  if (denied) return { success: false, error: denied };
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const snap = await adb.collection("Users").limit(1000).get();
+    const people = snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: d.id,
+          employeeNo: String(data.employeeNo ?? ""),
+          fullName: String(data.fullName ?? data.name ?? ""),
+          branch: String(data.branch ?? ""),
+        };
+      })
+      .filter((p) => p.employeeNo || p.fullName)
+      .sort((a, b) => a.fullName.localeCompare(b.fullName));
+    return { success: true, people };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to load directory" };
   }
 }

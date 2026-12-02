@@ -6,7 +6,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
 import { saveManpowerConfig } from "@/app/dashboard/staff-status/actions";
-import { emptyManpowerTotals, type ManpowerTotals } from "@/lib/staff-status/manpower";
+import {
+  DEFAULT_SHORTAGE_THRESHOLDS,
+  emptyManpowerTotals,
+  type ManpowerTotals,
+  type ShortageThresholds,
+} from "@/lib/staff-status/manpower";
 import { STAFF_STATUS_WAREHOUSES } from "@/lib/staff-status/types";
 
 type Props = {
@@ -14,24 +19,38 @@ type Props = {
   onOpenChange: (open: boolean) => void;
   initialTotals: ManpowerTotals;
   initialEffectiveFrom: string;
+  initialThresholds?: Record<string, ShortageThresholds>;
   onSaved: () => void;
 };
 
-export function ConfigureManpowerModal({ open, onOpenChange, initialTotals, initialEffectiveFrom, onSaved }: Props) {
+export function ConfigureManpowerModal({
+  open,
+  onOpenChange,
+  initialTotals,
+  initialEffectiveFrom,
+  initialThresholds,
+  onSaved,
+}: Props) {
   const { toast } = useToast();
   const [pending, startTransition] = useTransition();
   const [totals, setTotals] = useState<ManpowerTotals>(initialTotals);
   const [effectiveFrom, setEffectiveFrom] = useState(initialEffectiveFrom);
+  const [thresholds, setThresholds] = useState<Record<string, ShortageThresholds>>({});
 
   useEffect(() => {
     if (!open) return;
     setTotals({ ...emptyManpowerTotals(), ...initialTotals });
     setEffectiveFrom(initialEffectiveFrom);
-  }, [open, initialTotals, initialEffectiveFrom]);
+    const next: Record<string, ShortageThresholds> = {};
+    for (const wh of STAFF_STATUS_WAREHOUSES) {
+      next[wh] = initialThresholds?.[wh] ?? { ...DEFAULT_SHORTAGE_THRESHOLDS };
+    }
+    setThresholds(next);
+  }, [open, initialTotals, initialEffectiveFrom, initialThresholds]);
 
   const onSave = () => {
     startTransition(async () => {
-      const result = await saveManpowerConfig({ effectiveFrom, totals });
+      const result = await saveManpowerConfig({ effectiveFrom, totals, thresholds });
       if (!result.success) {
         toast({ title: "Save failed", description: result.error, variant: "destructive" });
         return;
@@ -44,15 +63,15 @@ export function ConfigureManpowerModal({ open, onOpenChange, initialTotals, init
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>Configure manpower</DialogTitle>
           <DialogDescription>
-            Set total staff headcount for each warehouse. Historical reports use the configuration effective on the
-            selected date.
+            Set headcount and shortage thresholds per warehouse. Warning band is below Normal % and at/above Warning %.
+            Critical is below Warning %.
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-4 py-2">
+        <div className="max-h-[60vh] space-y-4 overflow-y-auto py-2">
           <div>
             <label className="text-sm font-medium" htmlFor="manpower-effective">
               Effective from
@@ -66,30 +85,73 @@ export function ConfigureManpowerModal({ open, onOpenChange, initialTotals, init
               disabled={pending}
             />
           </div>
-          <div className="space-y-2">
-            {STAFF_STATUS_WAREHOUSES.map((wh) => (
-              <div key={wh} className="flex items-center justify-between gap-3">
-                <label className="text-sm font-medium" htmlFor={`manpower-${wh}`}>
-                  {wh}
-                </label>
-                <Input
-                  id={`manpower-${wh}`}
-                  type="number"
-                  min={0}
-                  step={1}
-                  className="w-28"
-                  value={totals[wh] ?? 0}
-                  disabled={pending}
-                  onChange={(e) =>
-                    setTotals((prev) => ({
-                      ...prev,
-                      [wh]: Math.max(0, Math.floor(Number(e.target.value) || 0)),
-                    }))
-                  }
-                />
+          {STAFF_STATUS_WAREHOUSES.map((wh) => (
+            <div key={wh} className="rounded-md border p-3">
+              <div className="mb-2 font-medium">{wh}</div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="text-xs text-muted-foreground" htmlFor={`manpower-${wh}`}>
+                    Total manpower
+                  </label>
+                  <Input
+                    id={`manpower-${wh}`}
+                    type="number"
+                    min={0}
+                    step={1}
+                    className="mt-1"
+                    value={totals[wh] ?? 0}
+                    disabled={pending}
+                    onChange={(e) =>
+                      setTotals((prev) => ({
+                        ...prev,
+                        [wh]: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-muted-foreground">Normal ≥ %</label>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={100}
+                    className="mt-1"
+                    value={thresholds[wh]?.normalMin ?? 80}
+                    disabled={pending}
+                    onChange={(e) =>
+                      setThresholds((prev) => ({
+                        ...prev,
+                        [wh]: {
+                          ...(prev[wh] ?? DEFAULT_SHORTAGE_THRESHOLDS),
+                          normalMin: Math.min(100, Math.max(0, Number(e.target.value) || 0)),
+                        },
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-muted-foreground">Warning ≥ %</label>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={100}
+                    className="mt-1"
+                    value={thresholds[wh]?.warningMin ?? 60}
+                    disabled={pending}
+                    onChange={(e) =>
+                      setThresholds((prev) => ({
+                        ...prev,
+                        [wh]: {
+                          ...(prev[wh] ?? DEFAULT_SHORTAGE_THRESHOLDS),
+                          warningMin: Math.min(100, Math.max(0, Number(e.target.value) || 0)),
+                        },
+                      }))
+                    }
+                  />
+                </div>
               </div>
-            ))}
-          </div>
+            </div>
+          ))}
         </div>
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={pending}>

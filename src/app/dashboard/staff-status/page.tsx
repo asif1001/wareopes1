@@ -7,7 +7,7 @@ import { StaffStatusClientPage } from "@/components/staff-status-client-page";
 import { emptyManpowerTotals } from "@/lib/staff-status/manpower";
 import { can } from "@/lib/permissions/resolve";
 import { guardPage } from "@/lib/permissions/server";
-import { getManpowerConfig, listStaffStatusEntries } from "./actions";
+import { getManpowerConfig, listPlannedLeave, listStaffStatusEntries } from "./actions";
 
 function todayIso() {
   const d = new Date();
@@ -17,10 +17,16 @@ function todayIso() {
 export default async function StaffStatusPage() {
   const access = await guardPage("staff_status");
   const date = todayIso();
-  const [listed, manpower] = await Promise.all([listStaffStatusEntries(date), getManpowerConfig(date)]);
+  const [listed, manpower, planned] = await Promise.all([
+    listStaffStatusEntries(date),
+    getManpowerConfig(date),
+    listPlannedLeave(),
+  ]);
   const entries = listed.success ? listed.entries : [];
   const totals = manpower.success ? manpower.totals : emptyManpowerTotals();
   const effectiveFrom = manpower.success ? manpower.effectiveFrom : null;
+  const thresholds = manpower.success ? manpower.thresholds : {};
+  const plannedLeave = planned.success ? planned.records : [];
 
   return (
     <div className="flex h-full flex-col">
@@ -36,6 +42,8 @@ export default async function StaffStatusPage() {
           initialEntries={entries}
           initialManpower={totals}
           initialManpowerEffectiveFrom={effectiveFrom}
+          initialThresholds={thresholds}
+          initialPlannedLeave={plannedLeave}
           currentUserId={access.userId}
           isAdmin={access.isAdmin}
           canAdd={can(access, "staff_status", "add")}
