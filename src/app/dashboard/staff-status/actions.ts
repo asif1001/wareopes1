@@ -526,15 +526,34 @@ function serializePlannedLeave(id: string, data: Record<string, unknown>): Plann
     history: Array.isArray(data.history)
       ? data.history
           .filter((h): h is Record<string, unknown> => !!h && typeof h === "object")
-          .map((h) => ({
-            at: String(h.at ?? ""),
-            by: String(h.by ?? ""),
-            byName: String(h.byName ?? ""),
-            action: String(h.action ?? ""),
-            note: h.note ? String(h.note) : undefined,
-          }))
+          .map((h) => {
+            const entry: PlannedLeaveRecord["history"][number] = {
+              at: String(h.at ?? ""),
+              by: String(h.by ?? ""),
+              byName: String(h.byName ?? ""),
+              action: String(h.action ?? ""),
+            };
+            if (h.note != null && String(h.note).trim()) entry.note = String(h.note);
+            return entry;
+          })
       : [],
   };
+}
+
+/** Firestore rejects undefined field values — omit optional note when empty. */
+function plannedLeaveHistoryForFirestore(
+  history: PlannedLeaveRecord["history"],
+): Array<{ at: string; by: string; byName: string; action: string; note?: string }> {
+  return history.map((h) => {
+    const entry: { at: string; by: string; byName: string; action: string; note?: string } = {
+      at: h.at,
+      by: h.by,
+      byName: h.byName,
+      action: h.action,
+    };
+    if (h.note != null && String(h.note).trim()) entry.note = String(h.note);
+    return entry;
+  });
 }
 
 export async function listPlannedLeave(): Promise<{ success: true; records: PlannedLeaveRecord[] } | { success: false; error: string }> {
@@ -618,16 +637,18 @@ export async function savePlannedLeave(
       if (!canEditStaffStatusEntry(actor, prev.createdBy)) {
         return { success: false, error: "You can only edit leave records you created (admins may edit any)." };
       }
-      const history = [
-        ...(prev.history ?? []),
-        {
-          at: nowIso,
-          by: access.userId,
-          byName: access.name,
-          action: "UPDATED",
-          note: `Period ${parsed.data.startDate}–${parsed.data.endDate} (${calendarDaysInclusive(parsed.data.startDate, parsed.data.endDate)} days)`,
-        },
-      ].slice(-40);
+      const history = plannedLeaveHistoryForFirestore(
+        [
+          ...(prev.history ?? []),
+          {
+            at: nowIso,
+            by: access.userId,
+            byName: access.name,
+            action: "UPDATED",
+            note: `Period ${parsed.data.startDate}-${parsed.data.endDate} (${calendarDaysInclusive(parsed.data.startDate, parsed.data.endDate)} days)`,
+          },
+        ].slice(-40),
+      );
       await ref.update({
         empNo: parsed.data.empNo,
         empName: parsed.data.empName,
@@ -708,6 +729,13 @@ export async function cancelPlannedLeave(
       return { success: false, error: "You can only cancel leave records you created (admins may cancel any)." };
     }
     const now = new Date();
+    const cancelEntry: PlannedLeaveRecord["history"][number] = {
+      at: now.toISOString(),
+      by: access.userId,
+      byName: access.name,
+      action: "CANCELLED",
+    };
+    if (reason.trim()) cancelEntry.note = reason.trim();
     await ref.update({
       isCancelled: true,
       cancellationReason: reason,
@@ -717,16 +745,7 @@ export async function cancelPlannedLeave(
       updatedAt: now,
       updatedBy: access.userId,
       updatedByName: access.name,
-      history: [
-        ...(prev.history ?? []),
-        {
-          at: now.toISOString(),
-          by: access.userId,
-          byName: access.name,
-          action: "CANCELLED",
-          note: reason || undefined,
-        },
-      ].slice(-40),
+      history: plannedLeaveHistoryForFirestore([...(prev.history ?? []), cancelEntry].slice(-40)),
     });
     revalidatePath("/dashboard/staff-status");
     return { success: true };
@@ -768,10 +787,12 @@ export async function archivePlannedLeave(
       updatedAt: now,
       updatedBy: access.userId,
       updatedByName: access.name,
-      history: [
-        ...(prev.history ?? []),
-        { at: now.toISOString(), by: access.userId, byName: access.name, action: "ARCHIVED" },
-      ].slice(-40),
+      history: plannedLeaveHistoryForFirestore(
+        [
+          ...(prev.history ?? []),
+          { at: now.toISOString(), by: access.userId, byName: access.name, action: "ARCHIVED" },
+        ].slice(-40),
+      ),
     });
     revalidatePath("/dashboard/staff-status");
     return { success: true };
@@ -802,10 +823,12 @@ export async function restorePlannedLeave(
       updatedAt: now,
       updatedBy: access.userId,
       updatedByName: access.name,
-      history: [
-        ...(prev.history ?? []),
-        { at: now.toISOString(), by: access.userId, byName: access.name, action: "RESTORED" },
-      ].slice(-40),
+      history: plannedLeaveHistoryForFirestore(
+        [
+          ...(prev.history ?? []),
+          { at: now.toISOString(), by: access.userId, byName: access.name, action: "RESTORED" },
+        ].slice(-40),
+      ),
     });
     revalidatePath("/dashboard/staff-status");
     return { success: true };
