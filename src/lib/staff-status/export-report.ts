@@ -188,21 +188,26 @@ function styleDataRows(
   toRow: number,
   colCount: number,
   altArgb: string,
+  evenArgb = "FFFFFFFF",
 ) {
   for (let r = fromRow; r <= toRow; r++) {
     const row = sheet.getRow(r);
-    const odd = (r - fromRow) % 2 === 1;
+    const banded = (r - fromRow) % 2 === 1;
     for (let c = 1; c <= colCount; c++) {
       const cell = row.getCell(c);
+      cell.font = { color: { argb: "FF000000" }, size: 11 };
+      cell.alignment = { vertical: "middle", horizontal: "left", wrapText: true };
       cell.border = {
-        top: { style: "thin", color: { argb: "FFE2E8F0" } },
-        left: { style: "thin", color: { argb: "FFE2E8F0" } },
-        bottom: { style: "thin", color: { argb: "FFE2E8F0" } },
-        right: { style: "thin", color: { argb: "FFE2E8F0" } },
+        top: { style: "thin", color: { argb: "FFB4B4B4" } },
+        left: { style: "thin", color: { argb: "FFB4B4B4" } },
+        bottom: { style: "thin", color: { argb: "FFB4B4B4" } },
+        right: { style: "thin", color: { argb: "FFB4B4B4" } },
       };
-      if (odd) {
-        cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: altArgb } };
-      }
+      cell.fill = {
+        type: "pattern",
+        pattern: "solid",
+        fgColor: { argb: banded ? altArgb : evenArgb },
+      };
     }
   }
 }
@@ -336,6 +341,9 @@ export async function downloadManpowerReportExcel(
   summary.autoFilter = { from: "A1", to: `I${r}` };
   for (let c = 1; c <= 9; c++) summary.getColumn(c).width = 16;
 
+  // Absence list: Excel table look ? dark blue header, white / light-blue banded rows
+  const absenceHeader = "FF1F4E78";
+  const absenceBand = "FFD9E1F2";
   const details = filterDetails(entries, filters);
   const detailSheet = wb.addWorksheet("Unplanned Absence");
   detailSheet.addRow([
@@ -348,11 +356,11 @@ export async function downloadManpowerReportExcel(
     "Reason",
     "Remarks",
   ]);
-  styleHeaderRow(detailSheet, 1, 8, red);
+  styleHeaderRow(detailSheet, 1, 8, absenceHeader);
   for (const e of details) {
     detailSheet.addRow([e.date, e.empNo, e.empName, e.source, e.warehouse, e.reason, e.reason, e.remark]);
   }
-  if (details.length) styleDataRows(detailSheet, 2, details.length + 1, 8, "FFFEE2E2");
+  if (details.length) styleDataRows(detailSheet, 2, details.length + 1, 8, absenceBand);
   detailSheet.views = [{ state: "frozen", ySplit: 1 }];
   if (details.length) detailSheet.autoFilter = { from: "A1", to: `H${details.length + 1}` };
   for (let c = 1; c <= 8; c++) detailSheet.getColumn(c).width = c === 3 || c === 8 ? 22 : 14;

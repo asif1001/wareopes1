@@ -60,6 +60,16 @@ describe("planned leave status and archive lifecycle", () => {
     expect(plannedLeaveStatus(r, "2027-01-10")).toBe("Archived");
   });
 
+  it("hides completed leave from the default vacation list", async () => {
+    const { isDefaultVacationView } = await import("@/lib/staff-status/planned-leave");
+    const upcoming = leave({ id: "1", empNo: "1", startDate: "2027-02-01", endDate: "2027-02-10" });
+    const onVac = leave({ id: "2", empNo: "2", startDate: "2026-12-01", endDate: "2027-01-02" });
+    const done = leave({ id: "3", empNo: "3", startDate: "2026-11-01", endDate: "2026-11-10" });
+    expect(isDefaultVacationView(upcoming, "2026-12-15")).toBe(true);
+    expect(isDefaultVacationView(onVac, "2026-12-15")).toBe(true);
+    expect(isDefaultVacationView(done, "2026-12-15")).toBe(false);
+  });
+
   it("builds dynamic daily rows only while on vacation", () => {
     const records = [leave({ id: "1", empNo: "12345", empName: "XYZ", startDate: "2026-12-01", endDate: "2027-01-02" })];
     expect(plannedLeaveDailyRows(records, "2026-11-30")).toHaveLength(0);
@@ -80,5 +90,15 @@ describe("planned leave status and archive lifecycle", () => {
     const existing = [leave({ id: "a", empNo: "12345", startDate: "2026-12-10", endDate: "2026-12-20" })];
     expect(findOverlappingLeave(existing, "12345", "2026-12-15", "2026-12-25")).not.toBeNull();
     expect(findOverlappingLeave(existing, "12345", "2026-12-21", "2026-12-25")).toBeNull();
+  });
+
+  it("blocks absence save when employee is already on annual leave that day", async () => {
+    const { findPlannedLeaveCoveringDate } = await import("@/lib/staff-status/planned-leave");
+    const records = [
+      leave({ id: "a", empNo: "13080", empName: "RUPINDER", startDate: "2026-12-01", endDate: "2026-12-20" }),
+    ];
+    expect(findPlannedLeaveCoveringDate(records, "13080", "2026-12-09")?.id).toBe("a");
+    expect(findPlannedLeaveCoveringDate(records, "13080", "2026-11-30")).toBeNull();
+    expect(findPlannedLeaveCoveringDate(records, "99999", "2026-12-09")).toBeNull();
   });
 });

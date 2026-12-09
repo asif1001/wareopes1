@@ -226,7 +226,7 @@ export function PlannedLeaveSection({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="default">Active + recent completed</SelectItem>
+            <SelectItem value="default">On vacation + Upcoming</SelectItem>
             <SelectItem value="On Vacation">On Vacation</SelectItem>
             <SelectItem value="Upcoming">Upcoming</SelectItem>
             <SelectItem value="Completed">Completed</SelectItem>

@@ -19,9 +19,17 @@ import {
   STAFF_PLANNED_LEAVE_COLLECTION,
   calendarDaysInclusive,
   findOverlappingLeave,
+  findPlannedLeaveCoveringDate,
   type PlannedLeaveInput,
   type PlannedLeaveRecord,
 } from "@/lib/staff-status/planned-leave";
+import {
+  STAFF_MASTER_COLLECTION,
+  WEEK_OFF_DAYS,
+  normalizeEmpKey,
+  type StaffMasterInput,
+  type StaffMasterRecord,
+} from "@/lib/staff-status/staff-master";
 import {
   STAFF_STATUS_COLLECTION,
   STAFF_STATUS_TRACKED_FIELDS,
@@ -215,6 +223,18 @@ export async function saveStaffStatusEntries(
         return {
           success: false,
           error: `Emp No / CPR "${row.empNo.trim()}" already has a record for ${row.date}.`,
+        };
+      }
+    }
+
+    const leaveSnap = await adb.collection(STAFF_PLANNED_LEAVE_COLLECTION).limit(500).get();
+    const plannedLeave = leaveSnap.docs.map((d) => serializePlannedLeave(d.id, d.data() as Record<string, unknown>));
+    for (const row of parsed.data) {
+      const onLeave = findPlannedLeaveCoveringDate(plannedLeave, row.empNo, row.date);
+      if (onLeave) {
+        return {
+          success: false,
+          error: `${row.empName.trim() || row.empNo.trim()} (Emp No ${row.empNo.trim()}) is already on Planned Annual Leave (${onLeave.startDate} – ${onLeave.endDate}). Do not add them to the absent list.`,
         };
       }
     }
@@ -863,5 +883,178 @@ export async function listStaffDirectory(): Promise<
     return { success: true, people };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : "Failed to load directory" };
+  }
+}
+
+// —— Staff master (Emp No, Name, week offs) ——
+
+function serializeStaffMaster(id: string, data: Record<string, unknown>): StaffMasterRecord {
+  return {
+    id,
+    empNo: String(data.empNo ?? ""),
+    empName: String(data.empName ?? ""),
+    weekOff1: String(data.weekOff1 ?? ""),
+    weekOff2: String(data.weekOff2 ?? ""),
+    createdBy: String(data.createdBy ?? ""),
+    createdByName: String(data.createdByName ?? ""),
+    createdAt: toIso(data.createdAt),
+    updatedBy: String(data.updatedBy ?? data.createdBy ?? ""),
+    updatedByName: String(data.updatedByName ?? data.createdByName ?? ""),
+    updatedAt: toIso(data.updatedAt),
+  };
+}
+
+export async function listStaffMaster(): Promise<
+  { success: true; records: StaffMasterRecord[] } | { success: false; error: string }
+> {
+  const denied = await actionDenied("staff_status", "view");
+  if (denied) return { success: false, error: denied };
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const snap = await adb.collection(STAFF_MASTER_COLLECTION).limit(2000).get();
+    const records = snap.docs
+      .map((d) => serializeStaffMaster(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => a.empName.localeCompare(b.empName) || a.empNo.localeCompare(b.empNo));
+    return { success: true, records };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to load staff master" };
+  }
+}
+
+const weekOffSchema = z.enum(WEEK_OFF_DAYS);
+const staffMasterRowSchema = z.object({
+  id: z.string().optional(),
+  empNo: z.string().trim().min(1).max(80),
+  empName: z.string().trim().min(1).max(160),
+  weekOff1: weekOffSchema,
+  weekOff2: z.union([weekOffSchema, z.literal("")]).optional(),
+});
+
+export async function saveStaffMasterEntries(
+  rows: StaffMasterInput[],
+): Promise<{ success: true; saved: number } | { success: false; error: string }> {
+  const access = await getAccess();
+  if (!access) return { success: false, error: "Not signed in" };
+  const canAdd = can(access, "staff_status", "add");
+  const canEditModule = can(access, "staff_status", "edit");
+  if (!canAdd && !canEditModule) return { success: false, error: "You do not have permission for this action" };
+
+  const parsed = z.array(staffMasterRowSchema).min(1).safeParse(rows);
+  if (!parsed.success) return { success: false, error: parsed.error.issues[0]?.message ?? "Invalid staff rows" };
+
+  const payloadKeys = new Map<string, number>();
+  for (const row of parsed.data) {
+    const key = normalizeEmpKey(row.empNo);
+    if (payloadKeys.has(key)) {
+      return { success: false, error: `Duplicate Emp No / CPR "${row.empNo.trim()}" in the form.` };
+    }
+    payloadKeys.set(key, 1);
+  }
+
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const existingSnap = await adb.collection(STAFF_MASTER_COLLECTION).limit(2000).get();
+    const existing = existingSnap.docs.map((d) => serializeStaffMaster(d.id, d.data() as Record<string, unknown>));
+    const byEmp = new Map(existing.map((r) => [normalizeEmpKey(r.empNo), r]));
+
+    const actor = {
+      userId: access.userId,
+      isAdmin: access.isAdmin,
+      canEditModule,
+      canDeleteModule: can(access, "staff_status", "delete"),
+    };
+    const now = new Date();
+    let saved = 0;
+
+    for (const row of parsed.data) {
+      const weekOff2 = row.weekOff2?.trim() || "";
+      if (weekOff2 && weekOff2 === row.weekOff1) {
+        return { success: false, error: `Week off 1 and week off 2 cannot be the same day for ${row.empNo}.` };
+      }
+      const key = normalizeEmpKey(row.empNo);
+      const match = row.id ? existing.find((e) => e.id === row.id) : byEmp.get(key);
+
+      if (match) {
+        if (row.id && match.id !== row.id) {
+          return { success: false, error: `Emp No / CPR "${row.empNo}" already exists.` };
+        }
+        if (!row.id && match) {
+          // Creating with emp that exists — treat as update of that record if allowed
+        }
+        if (!canEditStaffStatusEntry(actor, match.createdBy)) {
+          return { success: false, error: `You can only edit staff master rows you created (${row.empNo}).` };
+        }
+        const other = byEmp.get(key);
+        if (other && other.id !== match.id) {
+          return { success: false, error: `Emp No / CPR "${row.empNo}" already exists.` };
+        }
+        await adb.collection(STAFF_MASTER_COLLECTION).doc(match.id).update({
+          empNo: row.empNo.trim(),
+          empName: row.empName.trim(),
+          weekOff1: row.weekOff1,
+          weekOff2,
+          updatedAt: now,
+          updatedBy: access.userId,
+          updatedByName: access.name,
+        });
+      } else {
+        if (!canAdd) return { success: false, error: "You do not have permission to add" };
+        if (byEmp.has(key)) {
+          return { success: false, error: `Emp No / CPR "${row.empNo}" already exists.` };
+        }
+        await adb.collection(STAFF_MASTER_COLLECTION).add({
+          empNo: row.empNo.trim(),
+          empName: row.empName.trim(),
+          weekOff1: row.weekOff1,
+          weekOff2,
+          createdAt: now,
+          createdBy: access.userId,
+          createdByName: access.name,
+          updatedAt: now,
+          updatedBy: access.userId,
+          updatedByName: access.name,
+        });
+      }
+      saved += 1;
+    }
+
+    revalidatePath("/dashboard/staff-status");
+    return { success: true, saved };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to save staff master" };
+  }
+}
+
+export async function deleteStaffMasterEntry(
+  id: string,
+): Promise<{ success: true } | { success: false; error: string }> {
+  const access = await getAccess();
+  if (!access) return { success: false, error: "Not signed in" };
+  const canDeleteModule = can(access, "staff_status", "delete");
+  if (!canDeleteModule) return { success: false, error: "You do not have permission to delete" };
+
+  try {
+    const { getAdminDb } = await import("@/lib/firebase/admin");
+    const adb = await getAdminDb();
+    const ref = adb.collection(STAFF_MASTER_COLLECTION).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return { success: false, error: "Staff record not found" };
+    const prev = serializeStaffMaster(snap.id, snap.data() as Record<string, unknown>);
+    const actor = {
+      userId: access.userId,
+      isAdmin: access.isAdmin,
+      canEditModule: can(access, "staff_status", "edit"),
+      canDeleteModule,
+    };
+    if (!canDeleteStaffStatusEntry(actor, prev.createdBy)) {
+      return { success: false, error: "You can only delete staff master rows you created (admins may delete any)." };
+    }
+    await ref.delete();
+    revalidatePath("/dashboard/staff-status");
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Failed to delete staff master" };
   }
 }

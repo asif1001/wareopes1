@@ -12,9 +12,11 @@ import type { OilTank } from "@/types/onedelivery";
 import { cn } from "@/lib/utils";
 
 type TankRow = OilTank & {
+  branchId: string;
   branchName: string;
   pct: number;
   alert: "ok" | "low" | "critical";
+  rowKey: string;
 };
 
 function toDate(value: any): Date | null {
@@ -41,17 +43,20 @@ export function OilTanksPanel() {
         if (!active) return;
         const rows: TankRow[] = [];
         for (const branch of branches || []) {
-          for (const tank of branch.oilTanks || []) {
+          (branch.oilTanks || []).forEach((tank, index) => {
             const capacity = Number(tank.capacity) || 0;
             const level = Number(tank.currentLevel) || 0;
             const pct = capacity > 0 ? Math.max(0, Math.min(100, (level / capacity) * 100)) : 0;
+            const branchId = branch.id || branch.name || "branch";
             rows.push({
               ...tank,
+              branchId,
               branchName: branch.name || branch.id,
               pct,
               alert: pct < 10 ? "critical" : pct < 20 ? "low" : "ok",
+              rowKey: tank.id ? `${branchId}:${tank.id}` : `${branchId}:tank-${index}`,
             });
-          }
+          });
         }
         rows.sort((a, b) => a.pct - b.pct);
         setTanks(rows);
@@ -107,7 +112,7 @@ export function OilTanksPanel() {
                 const updated = toDate(tank.lastUpdated);
                 return (
                   <a
-                    key={tank.id}
+                    key={tank.rowKey}
                     href="/dashboard/oil-status"
                     className={cn(
                       "block rounded-md border p-3 transition hover:shadow-sm",

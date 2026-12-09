@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
-import { CalendarDays, Download, History, LayoutDashboard, Lock, Plus, Save, Settings, Trash2 } from "lucide-react";
+import { CalendarDays, Download, History, LayoutDashboard, Lock, Plus, Save, Settings, Trash2, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -20,6 +20,7 @@ import {
   deleteStaffStatusEntry,
   getManpowerConfig,
   listPlannedLeave,
+  listStaffMaster,
   listStaffStatusEntries,
   listStaffStatusEntriesRange,
   restorePlannedLeave,
@@ -37,7 +38,12 @@ import {
   downloadVacationReportPdf,
 } from "@/lib/staff-status/export-report";
 import { formatReportDate, formatReportPeriod } from "@/lib/staff-status/report";
-import { PLANNED_LEAVE_ABSENCE_TYPE, type PlannedLeaveRecord } from "@/lib/staff-status/planned-leave";
+import {
+  PLANNED_LEAVE_ABSENCE_TYPE,
+  findPlannedLeaveCoveringDate,
+  type PlannedLeaveRecord,
+} from "@/lib/staff-status/planned-leave";
+import type { StaffMasterRecord } from "@/lib/staff-status/staff-master";
 import {
   STAFF_STATUS_REASONS,
   STAFF_STATUS_WAREHOUSES,
@@ -46,9 +52,11 @@ import {
 } from "@/lib/staff-status/types";
 import { AvailabilityCard } from "@/components/staff-status/availability-card";
 import { ConfigureManpowerModal } from "@/components/staff-status/configure-manpower-modal";
+import { EmpLookupInput } from "@/components/staff-status/emp-lookup-input";
 import { PlannedLeaveEntryTable } from "@/components/staff-status/planned-leave-entry-table";
 import { PlannedLeaveModal } from "@/components/staff-status/planned-leave-modal";
 import { PlannedLeaveSection } from "@/components/staff-status/planned-leave-section";
+import { StaffMasterSection } from "@/components/staff-status/staff-master-section";
 
 type DraftRow = StaffStatusInput & {
   key: string;
@@ -112,6 +120,7 @@ type Props = {
   initialManpowerEffectiveFrom: string | null;
   initialThresholds?: Record<string, ShortageThresholds>;
   initialPlannedLeave?: PlannedLeaveRecord[];
+  initialStaffMaster?: StaffMasterRecord[];
   currentUserId: string;
   isAdmin: boolean;
   canAdd: boolean;
@@ -127,6 +136,7 @@ export function StaffStatusClientPage({
   initialManpowerEffectiveFrom,
   initialThresholds = {},
   initialPlannedLeave = [],
+  initialStaffMaster = [],
   currentUserId,
   isAdmin,
   canAdd,
@@ -146,6 +156,7 @@ export function StaffStatusClientPage({
   const [manpowerEffectiveFrom, setManpowerEffectiveFrom] = useState(initialManpowerEffectiveFrom || initialDate);
   const [thresholds, setThresholds] = useState<Record<string, ShortageThresholds>>(initialThresholds);
   const [plannedLeave, setPlannedLeave] = useState<PlannedLeaveRecord[]>(initialPlannedLeave);
+  const [staffMaster, setStaffMaster] = useState<StaffMasterRecord[]>(initialStaffMaster);
   const [rows, setRows] = useState<DraftRow[]>(() => {
     if (initialEntries.length) return [blankRow(initialDate || todayIso()), ...initialEntries.map(fromSaved)];
     return [blankRow(initialDate || todayIso()), blankRow(initialDate || todayIso()), blankRow(initialDate || todayIso())];
@@ -206,6 +217,15 @@ export function StaffStatusClientPage({
       return;
     }
     setPlannedLeave(result.records);
+  }, [toast]);
+
+  const loadStaffMaster = useCallback(async () => {
+    const result = await listStaffMaster();
+    if (!result.success) {
+      toast({ title: "Staff master", description: result.error, variant: "destructive" });
+      return;
+    }
+    setStaffMaster(result.records);
   }, [toast]);
 
   const loadDate = useCallback(
@@ -339,6 +359,19 @@ export function StaffStatusClientPage({
         toast({
           title: "Duplicate Emp No / CPR",
           description: `Emp No / CPR "${entry.empNo}" already has a record for ${entry.date}.`,
+          variant: "destructive",
+        });
+        return;
+      }
+    }
+
+    for (const row of payload) {
+      const day = (row.date || date).trim();
+      const onLeave = findPlannedLeaveCoveringDate(plannedLeave, row.empNo, day);
+      if (onLeave) {
+        toast({
+          title: "Already on annual leave",
+          description: `${row.empName.trim() || row.empNo.trim()} (Emp No ${row.empNo.trim()}) is already on Planned Annual Leave (${onLeave.startDate} – ${onLeave.endDate}). Do not add them to the absent list.`,
           variant: "destructive",
         });
         return;
@@ -502,6 +535,10 @@ export function StaffStatusClientPage({
           <TabsTrigger value="vacation" className="gap-1.5">
             <CalendarDays className="h-4 w-4" />
             Planned Annual Leave
+          </TabsTrigger>
+          <TabsTrigger value="staff-master" className="gap-1.5">
+            <Users className="h-4 w-4" />
+            Staff Master
           </TabsTrigger>
         </TabsList>
 
@@ -736,21 +773,27 @@ export function StaffStatusClientPage({
                           </Select>
                         </td>
                         <td className="border border-slate-300 p-0 align-middle">
-                          <Input
+                          <EmpLookupInput
+                            mode="empNo"
                             value={row.empNo}
+                            staffMaster={staffMaster}
                             disabled={!rowEditable || pending}
-                            onChange={(e) => updateRow(row.key, { empNo: e.target.value })}
                             className={cellInput}
                             placeholder="Emp / CPR No"
+                            onChange={(v) => updateRow(row.key, { empNo: v })}
+                            onPick={(p) => updateRow(row.key, { empNo: p.empNo, empName: p.empName })}
                           />
                         </td>
                         <td className="border border-slate-300 p-0 align-middle">
-                          <Input
+                          <EmpLookupInput
+                            mode="empName"
                             value={row.empName}
+                            staffMaster={staffMaster}
                             disabled={!rowEditable || pending}
-                            onChange={(e) => updateRow(row.key, { empName: e.target.value })}
                             className={cellInput}
                             placeholder="Employee name"
+                            onChange={(v) => updateRow(row.key, { empName: v })}
+                            onPick={(p) => updateRow(row.key, { empNo: p.empNo, empName: p.empName })}
                           />
                         </td>
                         <td className="border border-slate-300 p-0 align-middle">
@@ -845,7 +888,11 @@ export function StaffStatusClientPage({
         </TabsContent>
 
         <TabsContent value="vacation" className="mt-6 flex flex-col gap-8">
-          <PlannedLeaveEntryTable canAdd={canAdd} onSaved={() => void loadPlanned()} />
+          <PlannedLeaveEntryTable
+            canAdd={canAdd}
+            staffMaster={staffMaster}
+            onSaved={() => void loadPlanned()}
+          />
           <PlannedLeaveSection
             asOfDate={dashboardDate}
             records={plannedLeave}
@@ -860,6 +907,18 @@ export function StaffStatusClientPage({
             onArchive={onArchiveLeave}
             onRestore={onRestoreLeave}
             onDownload={(format) => void onDownloadVacation(format)}
+          />
+        </TabsContent>
+
+        <TabsContent value="staff-master" className="mt-6 flex flex-col gap-8">
+          <StaffMasterSection
+            records={staffMaster}
+            currentUserId={currentUserId}
+            isAdmin={isAdmin}
+            canAdd={canAdd}
+            canEdit={canEdit}
+            canDelete={canDelete}
+            onChanged={() => void loadStaffMaster()}
           />
         </TabsContent>
       </Tabs>

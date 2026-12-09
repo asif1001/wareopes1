@@ -163,6 +163,21 @@ export function isOnPlannedLeave(record: PlannedLeaveRecord, asOfDate: string): 
   return plannedLeaveStatus(record, asOfDate) === "On Vacation";
 }
 
+/** Active (On Vacation) planned leave for this emp on asOfDate, if any. */
+export function findPlannedLeaveCoveringDate(
+  records: PlannedLeaveRecord[],
+  empNo: string,
+  asOfDate: string,
+): PlannedLeaveRecord | null {
+  const key = empNo.trim().toLowerCase();
+  if (!key || !asOfDate) return null;
+  for (const r of records) {
+    if (r.empNo.trim().toLowerCase() !== key) continue;
+    if (isOnPlannedLeave(r, asOfDate)) return r;
+  }
+  return null;
+}
+
 export function rangesOverlap(aStart: string, aEnd: string, bStart: string, bEnd: string): boolean {
   return aStart <= bEnd && bStart <= aEnd;
 }
@@ -255,10 +270,10 @@ export function summarizePlannedLeave(
   return { onVacation, upcoming, returningToday, returningWithin7, recentlyCompleted };
 }
 
-/** Default vacation table: Upcoming, On Vacation, Completed (not yet archived). */
+/** Default vacation table: Upcoming and On Vacation only (completed hidden). */
 export function isDefaultVacationView(record: PlannedLeaveRecord, asOfDate: string): boolean {
   const status = plannedLeaveStatus(record, asOfDate);
-  return status === "Upcoming" || status === "On Vacation" || status === "Completed";
+  return status === "Upcoming" || status === "On Vacation";
 }
 
 export function defaultWarehouseFromBranch(branch?: string | null): string {

@@ -7,7 +7,9 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
 import { savePlannedLeave } from "@/app/dashboard/staff-status/actions";
+import { EmpLookupInput } from "@/components/staff-status/emp-lookup-input";
 import { addDaysIso, calendarDaysInclusive } from "@/lib/staff-status/planned-leave";
+import type { StaffMasterRecord } from "@/lib/staff-status/staff-master";
 import { STAFF_STATUS_WAREHOUSES } from "@/lib/staff-status/types";
 
 type DraftLeave = {
@@ -39,10 +41,11 @@ function blankLeave(): DraftLeave {
 
 type Props = {
   canAdd: boolean;
+  staffMaster: StaffMasterRecord[];
   onSaved: () => void;
 };
 
-export function PlannedLeaveEntryTable({ canAdd, onSaved }: Props) {
+export function PlannedLeaveEntryTable({ canAdd, staffMaster, onSaved }: Props) {
   const { toast } = useToast();
   const [pending, startTransition] = useTransition();
   const [rows, setRows] = useState<DraftLeave[]>(() => [blankLeave(), blankLeave(), blankLeave()]);
@@ -173,21 +176,27 @@ export function PlannedLeaveEntryTable({ canAdd, onSaved }: Props) {
               return (
                 <tr key={row.key} className="odd:bg-white even:bg-slate-50/60">
                   <td className="border border-slate-300 p-0 align-middle">
-                    <Input
+                    <EmpLookupInput
+                      mode="empNo"
                       value={row.empNo}
+                      staffMaster={staffMaster}
                       disabled={pending}
                       className={cellInput}
                       placeholder="Emp / CPR No"
-                      onChange={(e) => updateRow(row.key, { empNo: e.target.value })}
+                      onChange={(v) => updateRow(row.key, { empNo: v })}
+                      onPick={(p) => updateRow(row.key, { empNo: p.empNo, empName: p.empName })}
                     />
                   </td>
                   <td className="border border-slate-300 p-0 align-middle">
-                    <Input
+                    <EmpLookupInput
+                      mode="empName"
                       value={row.empName}
+                      staffMaster={staffMaster}
                       disabled={pending}
                       className={cellInput}
                       placeholder="Employee name"
-                      onChange={(e) => updateRow(row.key, { empName: e.target.value })}
+                      onChange={(v) => updateRow(row.key, { empName: v })}
+                      onPick={(p) => updateRow(row.key, { empNo: p.empNo, empName: p.empName })}
                     />
                   </td>
                   <td className="border border-slate-300 p-0 align-middle">
